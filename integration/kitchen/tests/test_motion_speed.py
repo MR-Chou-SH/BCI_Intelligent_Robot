@@ -8,6 +8,49 @@ from integration.kitchen.planning.speed import speed_factor
 
 
 class MotionSpeedTests(unittest.TestCase):
+    def test_dual_stream_is_detached_and_keeps_both_arm_rates_and_jaws(self):
+        from robot_arm.kitchen.platform import KitchenPlatform
+        from robot_arm.kitchen.control import tcp_pose
+        from integration.kitchen.runtime.client import LocalPlannerClient
+        p=KitchenPlatform(layout='kitchen_v3_norice_candidate_013',seed=0)
+        try:
+            expert=KitchenExpert(p,LocalPlannerClient(p),motion_profile='faster')
+            view=expert.view();qpos=p.scene.data.qpos.copy();reference=p.controller.reference.copy()
+            poses={s:tcp_pose(view.data,view.arms[s]) for s in ('left','right')}
+            start={s:pr[0].copy() for s,pr in poses.items()}
+            rotations={s:pr[1].copy() for s,pr in poses.items()}
+            end={s:xyz+[0,0,.025] for s,xyz in start.items()}
+            targets=expert.dual_line_targets(view,start,end,rotations,{'phase':'carry'},4)
+            self.assertIsNotNone(targets)
+            values=np.vstack([reference,targets])
+            self.assertLessEqual(np.max(np.abs(np.diff(values,axis=0))),.006+1e-9)
+            np.testing.assert_array_equal(values[:,[7,15]],np.tile(reference[[7,15]],(len(values),1)))
+            np.testing.assert_array_equal(p.scene.data.qpos,qpos)
+            np.testing.assert_array_equal(p.controller.reference,reference)
+            for offset,side in ((0,'left'),(8,'right')):
+                view.data.qpos[list(view.arms[side].qpos)]=values[-1,offset:offset+7]
+            import mujoco
+            mujoco.mj_kinematics(view.model,view.data)
+            for side in start:
+                self.assertLess(np.linalg.norm(tcp_pose(view.data,view.arms[side])[0]-end[side]),.0002)
+            with patch('integration.kitchen.planning.expert.solve_ik',return_value=SimpleNamespace(success=False)):
+                self.assertIsNone(expert.dual_line_targets(view,start,end,rotations,None,4))
+            np.testing.assert_array_equal(p.scene.data.qpos,qpos)
+        finally:p.close()
+
+    def test_standard_and_failed_dual_plan_use_legacy_path_before_execution(self):
+        for profile in ('standard','faster'):
+            expert=KitchenExpert.__new__(KitchenExpert);expert.motion_profile=profile;expert.contract=None
+            expert.view=Mock(return_value=SimpleNamespace(data=None))
+            expert.scene=SimpleNamespace(arms={'left':None,'right':None})
+            expert.dual_rotation=np.eye(3);expert.dual_points=Mock();expert.mark=Mock()
+            expert.dual_line_targets=Mock(return_value=None);expert.execute=Mock()
+            with patch('integration.kitchen.planning.expert.tcp_pose',return_value=(np.zeros(3),np.eye(3))):
+                expert.dual_line({s:np.array([0.,0.,.016]) for s in ('left','right')})
+            self.assertEqual(expert.dual_line_targets.called,profile=='faster')
+            self.assertEqual(expert.dual_points.call_count,2)
+            expert.execute.assert_not_called()
+
     def test_route_clock_is_independent_of_ik_knot_density(self):
         from integration.kitchen.planning.speed import polyline_clock
         # The same route must not acquire extra pauses from more IK samples.
@@ -55,8 +98,13 @@ class MotionSpeedTests(unittest.TestCase):
         self.assertEqual(seen,[('banana','standard'),('banana','standard'),('apple','faster')])
 
     def test_contact_operations_keep_original_rates(self):
+        expert=KitchenExpert.__new__(KitchenExpert);expert.motion_profile='faster'
         for phase in ('acquire','release','device'):
             self.assertEqual(speed_factor('faster',{'phase':phase}),1.)
+            self.assertEqual(expert.dual_step_limit({'phase':phase}),.004)
+        expert.motion_profile='standard'
+        self.assertEqual(expert.dual_step_limit(None),.010)
+        self.assertEqual(expert.dual_step_limit({'phase':'carry'}),.004)
         self.assertGreater(speed_factor('faster'),speed_factor('faster',{'phase':'carry'}))
         self.assertEqual(speed_factor('standard',{'phase':'carry'}),1.)
         with self.assertRaises(ValueError):speed_factor('invalid')

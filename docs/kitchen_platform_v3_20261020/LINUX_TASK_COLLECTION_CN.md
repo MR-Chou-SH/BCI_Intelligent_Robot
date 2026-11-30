@@ -8,19 +8,26 @@
 
 ## 1. Linux 环境
 
-本机已创建 `.venv/`，使用已有 CPython **3.12.12**，未替换系统 Python 3.10.12。依赖来自原 `robot_arm/requirements-kitchen-research.txt`，MuJoCo **3.12.0**、NumPy **2.5.3**、h5py **3.16.0** 及其十项锁定包全部安装成功。Windows 原实测解释器为3.12.14；这里单独记录 Linux 的实际版本，不冒称完全一致。
+2026-10-24 的 Linux 验证使用项目 `.venv/`、CPython **3.12.12**，未替换系统 Python 3.10.12。依赖来自原 `robot_arm/requirements-kitchen-research.txt`，MuJoCo **3.12.0**、NumPy **2.5.3**、h5py **3.16.0** 及其十项锁定包全部安装成功。Windows 原实测解释器为3.12.14；这里单独记录 Linux 的实际版本，不冒称完全一致。
 
-在项目根运行。当前机器可以直接使用 `.venv/bin/python`。需要重建时，先选择机器已有的 Python 3.12；本机的安装命令是：
+在项目根运行。已部署的机器可以直接使用 `.venv/bin/python`。在没有 `.venv/` 的新工作区中，以下命令由 uv 选择已有的 Python 3.12；禁止自动下载解释器，避免隐式改变 Python 版本：
 
 ```bash
 uv --cache-dir /tmp/kitchen-uv-cache venv \
-  --python /home/firedust/.local/share/uv/python/cpython-3.12.12-linux-x86_64-gnu/bin/python3.12 .venv
+  --python 3.12 --no-python-downloads .venv
 uv --cache-dir /tmp/kitchen-uv-cache pip install \
   --python .venv/bin/python -r robot_arm/requirements-kitchen-research.txt
+uv --cache-dir /tmp/kitchen-uv-cache pip check --python .venv/bin/python
 .venv/bin/python -B -m integration.kitchen.research_deploy_probe --inventory --compile-model
 ```
 
-解释器绝对路径是本机配置，不是其他 Linux 电脑的部署前提。有 `python3.12` 和 venv/pip 的机器也可按标准方式建环境并安装同一个 requirements。以上不需要安装或升级系统依赖。无窗口物理仿真与Linux EGL视频已验收；交互viewer未人工验收，RGB训练采集不在本轮范围。
+需要精确复现 Python 补丁版本时，把 `--python 3.12` 替换为已有 Python 3.12.12 的完整路径；不要覆盖正在使用的虚拟环境。有 `python3.12` 和 venv/pip 的机器也可按标准方式建环境并安装同一个 requirements。以上不需要安装或升级系统依赖。历史无窗口物理仿真与 Linux EGL 视频已验收；交互 viewer 未人工验收，RGB 训练采集不在本轮范围。
+
+2026-11-09 在当前工作区重新部署：复用已有 Python **3.12.12**，安装上述十项锁定依赖，`pip check` 和原生模型编译通过，Kitchen 回归测试 **93/93 PASS**。通过正式批量入口执行 `L1:apple`、research seed 0、`faster`、单进程单样本：30.64 秒仿真轨迹，实际采集 **8.33 秒**（含独立重放），任务成功且 qpos/qvel 重放误差均为 0；`--resume` 在约 0.42 秒内跳过已有样本，报告、轨迹和标注的哈希及修改时间均未改变。这是环境验收，未修改规划器，不代表长任务或全目录性能验收。证据位于 `experiments/kitchen_platform_v3/collections/local_setup_20261109/`，包括 `environment.json`、`tests.log`、`apple_smoke/` 和 `resume_check.json`；生成物不进入 Git。本次仅验证无图像 CPU 仿真，未安装 GPU 仿真/训练依赖，未验证 GUI 或操作硬件。
+
+日常使用可运行 `source .venv/bin/activate`；IDE 的 Python 解释器选择当前仓库的 `.venv/bin/python`。采集脚本已直接使用该解释器，不要求先激活。现行 V3 批量参数与续跑方式见[全任务自动采集](DATASET_COLLECTION_CN.md)。
+
+2026-11-09 后续完成长轨迹优化：本机 D09 香蕉＋热狗、单进程、无图像，`--motion-profile faster` 的三次完整脚本耗时为 **58.10–58.73 秒**，均包含完整重放且任务成功；Kitchen 回归增至 **98/98 PASS**。默认仍为 `standard`。使用新输出目录，旧源码对应的计划不能直接续跑。具体条件、数据路径和命令见[一分钟采集优化记录](../development_log/2026-11-09-kitchen-under-one-minute.md)。
 
 ## 2. 不改变左右布局的局部随机化
 

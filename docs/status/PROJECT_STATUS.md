@@ -1,8 +1,10 @@
 # Project Status
 
-Last updated: 2026-10-28
+Last updated: 2026-11-09
 
 ## Kitchen Linux / Task Collection Development
+
+2026-11-09 long-trajectory optimization: D09 banana/hotdog with `faster`, one CPU worker and no images now completes in **57.38–58.02 seconds**, including full independent replay. Three final CLI measurements (seed 0 twice, seed 1 once), including interpreter startup, took **58.10–58.73 seconds** on Ryzen 5 9600X. All qualified with zero qpos/qvel replay error; **98 tests pass**, and standard L1 apple also qualifies. Static contact topology caches, reduced redundant queries/control allocations, and continuous dual-arm timing retain 500 Hz physics, 25 Hz actions/states and existing final acceptance. Full-catalog timing and RGB collection are outside this measurement. See [implementation, evidence and commands](../development_log/2026-11-09-kitchen-under-one-minute.md).
 
 2026-10-28 collection efficiency / LeRobot: manual expert collection has no realtime sleep. Compact step replies, static object-geom caching, replay boundary batching and25-command expert batches retain500Hz physics and existing checks. Faster meal approaches now stream across the acquire boundary, with bounded higher cruise/open-door/gripper request rates. Same-initial-state R5 hotdog seed0 duration41.32→31.72s; D09 banana/hotdog seed0 duration447.32→383.56s and observed collection wall216.15→160.56s, including replay. **93 tests pass**, with9 distinct native case/seed pairs qualifying at incremental revisions and zero replay error. H5 remains raw truth;16D25Hz LeRobot mapping/writer adapter and real-source export plans are implemented, while actual LeRobot serialization and Unity images await a conversion/render environment. No dependencies or policy checkpoints installed, no full200-sample batch launched. See [evidence](../development_log/2026-10-28-kitchen-efficiency-lerobot.md) and [format/training plan](../kitchen_platform_v3_20261020/LEROBOT_PI05_CN.md).
 

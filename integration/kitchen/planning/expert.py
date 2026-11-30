@@ -726,6 +726,15 @@ class KitchenExpert(TaskExecution,ExpertMotion):
         return self.place(destination,slot=.11 if destination=="tray" else 0.,defer_oven_exit=defer_oven_exit)
 
 
+    def dual_step_limit(self,contract):
+        if self.motion_profile=='faster':
+            # Planner requests remain below the controller's 0.7rad/s joint
+            # and 0.12m/s TCP caps. Keep acquire/release at their original rate.
+            if contract is None:return .020
+            if contract['phase']=='carry':return .006
+        return .004 if contract is not None else .010
+
+
     def dual_points(self, positions, rotation=None, contract=None, transit=False):
         rotation=self.dual_rotation if rotation is None else rotation
         rotations=rotation if isinstance(rotation,dict) else {s:rotation for s in ("left","right")}
@@ -774,7 +783,7 @@ class KitchenExpert(TaskExecution,ExpertMotion):
             # Free-space approach needs a wrist roll of ~3.4rad; the old
             # .004rad/frame cap (600 frames) could not cover it. Keep the slow
             # rate only while a contact contract is active.
-            step_limit = .004 if contract is not None else .010
+            step_limit = self.dual_step_limit(contract)
             scale = min(1., step_limit / peak) if peak else 1.
             for offset, side in ((0,"left"),(8,"right")):
                 proposed[offset:offset+7] += scale * (goals[side]-current[offset:offset+7])
@@ -794,8 +803,51 @@ class KitchenExpert(TaskExecution,ExpertMotion):
         view = self.view()
         start = {s: tcp_pose(view.data,self.scene.arms[s])[0] for s in ("left","right")}
         count = max(1,int(math.ceil(max(np.linalg.norm(np.asarray(positions[s])-start[s]) for s in start)/.008)))
+        active=self.contract if contract is None else contract
+        if self.motion_profile=='faster':
+            targets=self.dual_line_targets(view,start,positions,rotation,active,count)
+            if targets is not None:
+                started=self.platform.controller.tick
+                for first in range(0,len(targets),25):self.execute(targets[first:first+25],active)
+                # Keep the same measured endpoint acceptance as the legacy path.
+                self.dual_points(positions,rotation,active,transit)
+                self.events.append({'stage':'dual_motion_stream','tick':self.platform.controller.tick,
+                    'start_tick':started,'frames':len(targets),'cartesian_knots':count})
+                return
+            self.mark('dual_motion_stream_fallback',reason='IK_OR_RATE_LIMIT')
         for i in range(1,count+1):
             self.dual_points({s:start[s]+(np.asarray(positions[s])-start[s])*i/count for s in start},rotation,contract,transit)
+
+
+    def dual_line_targets(self,view,start,positions,rotation,contract,count):
+        """Plan both arms on one clock; fall back before any live movement."""
+        from .speed import polyline_clock
+        rotations=rotation if isinstance(rotation,dict) else {s:rotation for s in start}
+        initial=self.platform.controller.reference.copy();points=[initial.copy()]
+        for i in range(1,count+1):
+            target=points[-1].copy()
+            for offset,side in ((0,'left'),(8,'right')):
+                position=start[side]+(np.asarray(positions[side])-start[side])*i/count
+                result=solve_ik(view,side,position,rotations[side],max_iterations=500,
+                    position_tolerance=.0002,rotation_tolerance=.003)
+                if not result.success:return None
+                target[offset:offset+7]=result.q
+                view.data.qpos[list(view.arms[side].qpos)]=result.q
+            points.append(target)
+        step_limit=self.dual_step_limit(contract)
+        costs=np.max(np.abs(np.diff(points,axis=0)),axis=1)/step_limit
+        frames=None
+        for _ in range(12):
+            values=polyline_clock(points,costs,frames)
+            if len(values)>6000:return None
+            current=initial.copy();targets=[]
+            for proposed in values:
+                accepted=self.platform.controller.prepare_joint_targets(proposed,reference=current)
+                if not np.allclose(accepted,proposed,atol=1e-9,rtol=0.):break
+                current=accepted;targets.append(current.copy())
+            else:return targets
+            frames=math.ceil(len(values)*1.12)
+        return None
 
 
     def dual_grip(self, value, contract, force=True):
