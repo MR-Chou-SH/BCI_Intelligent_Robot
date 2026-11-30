@@ -10,6 +10,19 @@ from integration.kitchen.planning.common import ExpertFailure
 # side) and meals the right half, so one fine instruction means one placement.
 FRUIT_TRAY_SLOT = -.11
 
+
+def preparation_is_initial_settle(case):
+    """True when ``prepare`` only runs the one-second initial settle.
+
+    Those tasks start from the plain research initialization, so
+    ``reset(seed)`` followed by 500 substeps reproduces the recorded initial
+    state bit for bit. Policy evaluation may therefore use fresh seeds for
+    them; tasks whose preparation moves objects or the door may not.
+    """
+    task = "R2" if case["task"] == "D03" else case["task"]
+    return task not in ("R1", "R2", "R3", "R4", "B1")
+
+
 class TaskExecution:
     def prepare(self, case):
         task,fruit,meal=case["task"],case["fruit"],case["meal"]
