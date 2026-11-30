@@ -58,12 +58,20 @@ class PolicyClient:
     def __init__(self, host='127.0.0.1', port=8001, timeout=120):
         self.host, self.port, self.timeout = host, port, timeout
         self.metadata = None
+        self.chunk_id = 0
         self.timings = deque(maxlen=4096)
 
-    def infer(self, observation, *, prefix=None, delay=0, reset=False):
+    def infer(self, observation, *, prefix=None, delay=0, reset=False, prefix_start=0, chunk_id=0,
+              execution_horizon=None):
+        """``chunk_id``/``prefix_start`` drive server-side RTC: the chunk being executed and
+        how many of its frames are already used, so the next chunk can agree with it."""
         started = time.perf_counter()
+        if type(chunk_id) is not int or chunk_id < 0 or type(prefix_start) is not int or prefix_start < 0:
+            raise ValueError('Invalid RTC chunk identity')
         request = {**observation, 'schema': SCHEMA, 'inference_delay': int(delay),
-                   'reset': bool(reset), 'prefix': None if prefix is None else prefix.tolist()}
+                   'reset': bool(reset), 'prefix': None if prefix is None else prefix.tolist(),
+                   'rtc': {'chunk_id': chunk_id, 'prefix_start': int(prefix_start),
+                           'execution_horizon': None if execution_horizon is None else int(execution_horizon)}}
         body = json.dumps(request, allow_nan=False).encode()
         if len(body) > MAX_BYTES:
             raise ValueError('Observation exceeds protocol limit')
@@ -90,6 +98,9 @@ class PolicyClient:
             if (model.ndim != 2 or model.shape[0] != len(actions) or not 1 <= model.shape[1] <= 64
                     or not np.isfinite(model).all()):
                 raise ValueError('Invalid model-space RTC prefix')
+            self.chunk_id = reply.get('chunk_id', 0)
+            if type(self.chunk_id) is not int or self.chunk_id < 0:
+                raise ValueError('Invalid RTC chunk id in reply')
             self.timings.append({'warmup': bool(reset), 'frame': observation['frame'],
                 'started_at': started,
                 'client_ms': (time.perf_counter()-started)*1000,
@@ -114,13 +125,23 @@ class ChunkBuffer:
             return None
         return self.model[max(0, now-self.start):].copy()
 
-    def merge(self, observed_frame, actions, model, now):
+    def merge(self, observed_frame, actions, model, now, limit=None):
+        """Install a chunk from ``now``; ``limit`` caps how many frames it may drive.
+
+        The cap makes the execution length independent of inference latency: without
+        it the executed prefix is ``len(chunk) - latency`` at best, and each new chunk
+        replaces whatever the old one still had left.
+        """
         if observed_frame > now:
             raise ValueError('Chunk starts in the future')
         skip = now - observed_frame
         if skip >= len(actions):
             return False
-        self.start, self.actions, self.model = now, actions[skip:].copy(), model[skip:].copy()
+        self.start = now
+        self.actions = actions[skip:].copy()
+        self.model = model[skip:].copy()
+        if limit is not None:
+            self.actions, self.model = self.actions[:limit], self.model[:limit]
         return True
 
     def get(self, now):

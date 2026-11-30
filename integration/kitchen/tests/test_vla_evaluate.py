@@ -70,13 +70,40 @@ class BatchEvaluationTests(unittest.TestCase):
             identity = batch.training_identity(checkpoint, [10000])
             self.assertEqual(identity['training_seeds'], [7])
 
+    def test_openpi_checkpoint_reads_seeds_from_the_lerobot_dataset(self):
+        import numpy as np
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            checkpoint, dataset = root/'checkpoint', root/'dataset'
+            (checkpoint/'params').mkdir(parents=True)
+            (checkpoint/'params'/'manifest.ocdbt').write_bytes(b'params')
+            stats = checkpoint/'assets'/'kitchen_bci_v3_40pi_20261114'
+            stats.mkdir(parents=True)
+            (stats/'norm_stats.json').write_text(json.dumps({'norm_stats': {}}))
+            (dataset/'meta').mkdir(parents=True)
+            replace_json(dataset/'meta'/'kitchen_bci.json',
+                         {'episodes': [{'seed': 7}, {'seed': 9}]})
+            with self.assertRaisesRegex(ValueError, 'need --dataset'):
+                batch.training_identity(checkpoint, [10000])
+            with self.assertRaisesRegex(ValueError, 'occur in training'):
+                batch.training_identity(checkpoint, [7, 8], dataset)
+            identity = batch.training_identity(checkpoint, [10000], dataset)
+            self.assertEqual(identity['format'], 'openpi')
+            self.assertEqual(identity['training_seeds'], [7, 9])
+            self.assertEqual(len(identity['model_sha256']), 64)
+            self.assertEqual(identity['camera_rig'], camera_rig())
+            # The identity must follow this checkpoint, not another one.
+            (checkpoint/'params'/'manifest.ocdbt').write_bytes(b'params-changed')
+            other = batch.training_identity(checkpoint, [10000], dataset)
+            self.assertNotEqual(other['model_sha256'], identity['model_sha256'])
+
     def test_multiple_seeds_share_one_folder_and_resume_does_not_execute_again(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp); source = root/'trajectory.h5'; source.write_bytes(b'raw')
             replace_json(root/'report.json', {'initialization_profile': 'research'})
             args = SimpleNamespace(run=root, checkpoint=None, manifest=None, output=root/'batch',
                 seed_start=10000, episodes=3, seconds=60., clock='realtime', replan_remaining=40,
-                host='127.0.0.1', port=8001, video=True, audit=True, episode_timeout=600., resume=False)
+                host='127.0.0.1', port=8001, video=True, audit=True, episode_timeout=600., resume=False, dataset=None)
             identity = {'model_sha256': 'model', 'camera_rig': camera_rig()}
             calls = []
             def trial(command, directory, seed, sha, timeout):

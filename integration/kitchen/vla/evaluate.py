@@ -32,25 +32,52 @@ def stop_process(process):
         process.wait(timeout=5)
 
 
-def training_identity(checkpoint, seeds):
-    """Obtain actual training seeds from the checkpoint's dataset provenance."""
-    contract = read(checkpoint/'kitchen_policy.json')
-    description_path = Path(contract['dataset'])/'kitchen_export.json'
-    description = read(description_path)
-    training_seeds = set()
-    for episode in description['source_episodes']:
-        report = read(Path(episode['source']).with_name('report.json'))
-        if report['verification']['sha256'] != episode['source_sha256']:
-            raise ValueError('Training source provenance changed')
-        if report['initialization_profile'] == 'research':
-            training_seeds.add(report['seed'])
+def training_identity(checkpoint, seeds, dataset=None):
+    """Obtain actual training seeds from the checkpoint's dataset provenance.
+
+    Two checkpoint layouts are accepted:
+    * SmolVLA: ``kitchen_policy.json`` points at the exported dataset.
+    * openpi π0.5 (JAX): ``params/`` + ``assets/<asset_id>/norm_stats.json``. The
+      checkpoint does not record the source dataset path, so ``--dataset`` names
+      the LeRobot dataset whose ``meta/kitchen_bci.json`` holds every seed.
+    """
+    contract_path = checkpoint/'kitchen_policy.json'
+    if contract_path.is_file():
+        contract = read(contract_path)
+        description_path = Path(contract['dataset'])/'kitchen_export.json'
+        description = read(description_path)
+        training_seeds = set()
+        for episode in description['source_episodes']:
+            report = read(Path(episode['source']).with_name('report.json'))
+            if report['verification']['sha256'] != episode['source_sha256']:
+                raise ValueError('Training source provenance changed')
+            if report['initialization_profile'] == 'research':
+                training_seeds.add(report['seed'])
+        overlap = set(seeds) & training_seeds
+        if overlap:
+            raise ValueError(f'Evaluation seeds occur in training: {sorted(overlap)}')
+        files = {p.name: digest(p) for p in sorted(checkpoint.iterdir()) if p.is_file()}
+        return {'format': 'smolvla', 'training_seeds': sorted(training_seeds),
+                'dataset_export_sha256': digest(description_path),
+                'checkpoint_files': files, 'model_sha256': files['model.safetensors'],
+                'camera_rig': camera_rig(contract.get('camera_rig', contract['camera']))}
+    if not (checkpoint/'params').is_dir():
+        raise ValueError(f'Not a SmolVLA or openpi checkpoint: {checkpoint}')
+    if dataset is None:
+        raise ValueError('openpi checkpoints need --dataset to prove seed provenance')
+    description_path = Path(dataset)/'meta'/'kitchen_bci.json'
+    if not description_path.is_file():
+        raise ValueError(f'Dataset has no meta/kitchen_bci.json: {dataset}')
+    extra = read(description_path)
+    training_seeds = {int(episode['seed']) for episode in extra['episodes']}
     overlap = set(seeds) & training_seeds
     if overlap:
         raise ValueError(f'Evaluation seeds occur in training: {sorted(overlap)}')
-    files = {p.name: digest(p) for p in sorted(checkpoint.iterdir()) if p.is_file()}
-    return {'training_seeds': sorted(training_seeds), 'dataset_export_sha256': digest(description_path),
-            'checkpoint_files': files, 'model_sha256': files['model.safetensors'],
-            'camera_rig': camera_rig(contract.get('camera_rig', contract['camera']))}
+    from .openpi_backend import checkpoint_digest
+    model_sha, stats_files = checkpoint_digest(checkpoint)
+    return {'format': 'openpi', 'training_seeds': sorted(training_seeds),
+            'dataset_export_sha256': digest(description_path), 'checkpoint_files': {},
+            'model_sha256': model_sha, 'norm_stats_files': stats_files, 'camera_rig': camera_rig()}
 
 
 def trial(command, directory, seed, model_sha, timeout):
@@ -120,7 +147,7 @@ def evaluate(args):
     if data['task']['task'] != 'L1' or read(source.with_name('report.json'))['initialization_profile'] != 'research':
         raise ValueError('Batch fresh-state evaluation currently requires research L1')
     seeds = list(range(args.seed_start, args.seed_start+args.episodes))
-    identity = training_identity(checkpoint, seeds)
+    identity = training_identity(checkpoint, seeds, args.dataset)
     output = args.output or run/f'eval_batch_{datetime.now():%Y%m%d_%H%M%S_%f}'
     plan = {'schema': 'kitchen_policy_batch_plan_v1', 'source': str(source), 'source_sha256': digest(source),
             'checkpoint': str(checkpoint), 'seeds': seeds, 'seconds': args.seconds, 'clock': args.clock,
@@ -209,6 +236,8 @@ def main(argv=None):
     parser.add_argument('--audit', action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument('--episode-timeout', type=float, default=600)
     parser.add_argument('--resume', action='store_true')
+    parser.add_argument('--dataset', type=Path,
+                        help='LeRobot dataset of the training run; required for openpi π0.5 seed provenance')
     args = parser.parse_args(argv)
     if (not 1 <= args.episodes <= 1000 or not 0 <= args.seed_start <= 2**32-args.episodes
             or not 1 <= args.port <= 65535 or not 1 <= args.replan_remaining < 50
