@@ -136,3 +136,171 @@ A800用户区（`/mnt/dex/a800/home/qujiayu`）共约1.6 TB，其中本项目新
 - 必须按团队 `~/b300_cuda129_upgrade/README.md`：用 `~/openpi/.venv_b300_cublas`（cuBLAS 12.9）、把其 `nvidia/cuda_nvcc/bin` 放到PATH最前、`XLA_FLAGS=--xla_gpu_enable_triton_gemm=false`、数据并行 `fsdp=1`。默认环境会因JAX 0.5.3按sm_101生成Triton GEMM而在编译时退出。
 - 采样检查（全量数据，CPU）：逐episode重复次数与设定一致；任务类型占比与设计最大差0.005%，原子任务6.4%→17.5%；8327个阶段的细指令索引与距阶段结束帧数自洽；粗/细混合实测0.496/0.504，细指令与阶段一致、越过阶段末尾的动作保持、粗指令样本未改动；与LeRobot加载器实际动作块一致。阶段开始1秒内“细指令+该阶段动作”的样本由每百万样本约2250个增至约19700个（约8.8倍）；能否提升指令遵循仍需训练后用换指令测试验证。
 - 4卡（GPU 0–3）batch 1024实测：5.95秒/步、172样本/秒、GPU利用率100%（32个数据进程足够），前80步loss 0.071→0.019。按此：加权数据1轮10,498步约17.4小时、2轮约34.7小时；按不重复帧1轮约10.9小时、2轮约21.7小时（另加约12分钟启动与每次约1–2分钟保存检查点）。团队完整升级环境报告5.43秒/步。
+
+**B300训练完成（2026-11-17 13:41，服务器时间）**：`pi05_kitchen_bci_b300`，实验名 `b1024_1ep_20261116`，4×L20D、batch 1024、11,000步（约加权数据1轮），总耗时18小时53分（含启动与保存），日志无Traceback。loss：0.071（第0步）→0.0003（第8,900步起保持到最后），grad_norm约0.008–0.010。B300 CPFS保留检查点5000、10000、10999（各含train_state，可续训）。
+
+最终检查点10999的推理文件（`params/`、`assets/kitchen_bci_v3_40pi_20261114/norm_stats.json`、`_CHECKPOINT_METADATA`，共18个文件、12,440,394,505字节；**未含**仅续训需要的`train_state`）：
+- OSS：`oss://cri-ddk33nxnhdntfn4q-registry/jiayu/checkpoints/pi05_kitchen_bci_b300/b1024_1ep_20261116/10999/`（B300用ossutil内网上传，10秒）
+- 本机：`/home/user/data-staging/jiayu/checkpoints/pi05_kitchen_bci_b300/b1024_1ep_20261116/10999`（OSS下载约68 MB/s、3分钟），18个文件MD5与B300源文件逐一一致。
+
+尚未做指令遵循评估。
+
+## π0.5推理接入仿真（2026-11-17）
+
+训练出来的π0.5检查点通过现有的仿真策略边界层直接驱动MuJoCo，仿真进程里不装JAX。
+
+### 结构
+
+仿真的策略边界层本来就是「仿真进程 ⇄ 独立推理进程」的HTTP协议（`integration/kitchen/vla/protocol.py`，`kitchen_vla_v1`，JSON+base64，不用pickle）。本次新增一个后端，其余（chunk缓冲、`replan_remaining`、超时、下溢计数、动作限幅统计、成功判定、批量评测）全部复用：
+
+| 文件 | 作用 |
+| --- | --- |
+| `vla/openpi_backend.py`（新） | π0.5后端：请求校验、openpi键名、检查点身份、`Policy.infer`、服务端RTC |
+| `vla/server.py` | `--backend {smolvla,openpi}`、`--config-name`、`--num-steps`、`--rtc`、`--execution-horizon` |
+| `vla/environment.py`、`vla/rollout.py` | `--limits {training,default}`：推理控制器与训练数据一致；`--guard-mode {stop,record}`：安全审计停止或只记录（见下）；`--clock {realtime,lockstep,sync}` 与 `--execution-chunk`；夹爪刚度、垫面摩擦；新初态种子的准备阶段；视频字幕与高清复核视频 |
+| `vla/criteria.py`（新） | 策略评测判据（见下文「评测判据」） |
+| `vla/observation.py` | `GapCorrection`：夹爪开口状态补偿（见「夹爪刚度与状态尺度」） |
+| `vla/pad_friction.py`（新） | 单向（棘轮式）垫面摩擦，实验用，默认关闭 |
+| `vla/evaluate.py` | `training_identity` 支持openpi检查点（`--dataset` 提供种子来源） |
+| `vla/evaluate_cases.py`、`vla/long_eval.py`（新） | 多任务/长任务批量评测：每个episode独立进程，逐种子封存结果，`summary.json` 可续跑；评测种子与训练清单重叠时拒绝运行 |
+| `scripts/kitchen_smolvla.sh` | `serve-openpi`、`long-eval` 子命令 |
+
+### 设计要点
+
+1. **推理时不应用训练配置的repack。** openpi的 `create_trained_policy()` 本身就不使用 `data_config.repack_transforms`（训练专用的 `InstructionGranularity` 粗细指令混合也在其中），推理请求直接使用repack之后的键名：`observation/state`、`observation/images/camera1..3`、`prompt`。后端 `observation_frame()` 负责把协议里的 `observation.images.cameraN` 转成这些键；prompt原样使用请求中的指令。（2026-11-17首版曾把训练repack传回推理链，导致 `KeyError: 'action'`，已改正。）
+2. **检查点身份不哈希12 GB参数。** `checkpoint_digest()` 用参数树文件清单（相对路径+大小）+ `_CHECKPOINT_METADATA` + `norm_stats.json` 内容生成SHA256，并检查 `assets/` 下有norm stats、`params/` 非空，能区分不同step、发现截断拷贝。以 `model_sha256` 暴露，`evaluate.py` 逐episode的模型一致性检查不用改。
+3. **推理控制器必须与采集一致（`--limits training`，默认）。** 训练数据（direct-fast/adaptive）是在准备阶段之后、把私有控制器放宽4倍录制的（`collect_experts.one_case`：关节2.8 rad/s、TCP指令0.48 m/s、夹爪0.008/帧），安全判据是放宽4倍的25 Hz审计（有意接触160 N、普通接触60 N、实测TCP 0.6 m/s、手指软限位容差2 mm），并允许水龙头把手、微波炉门把手和启动键接触。推理环境在初始稳定之后直接复用同一个 `relax()` 与 `Audit`。`--limits default` 保留保守控制器（0.7 rad/s、0.12 m/s、15/40 N护栏）。两者都是仿真设置，不是真实FR3认证。
+
+4. **可复现。** 后端的flow-matching噪声来自 `numpy.random.default_rng(--seed)`，每个episode重置时重新开始，所以lockstep下同一（场景种子、检查点、seed）得到同一条轨迹，不再取决于服务端之前回答过多少次请求（首批实测前没有这一步，那批结果不可复现）。
+5. **任务成功与安全审计分开报告（`--guard-mode`）。** `stop`（默认，与采集标准一致）在第一次违规时停住控制器，这一episode就算失败；`record` 只记录违规（帧号、类型，最多50条详情+总帧数），episode继续，`report.json` 同时给出 `task_success` 与 `clean_success`（任务成功且无违规）。
+
+### 本机推理环境（2026-11-17实测）
+
+- 解释器：`/home/user/Projects/maniskill_myws/third_party/openpi/.venv`（JAX 0.5.3，能在RTX 5060 Ti上运行；该仓库自身openpi是maniskill分支，不改它）。
+- 源码：`/home/user/Projects/openpi-kitchen-bci`（`github.com/bitqjy/openpi`，本地分支 `feature/kitchen-bci-rtc`，基于 `feature/kitchen-bci-pi05`），用 `OPENPI_SRC`/`PYTHONPATH` 优先导入。`--rtc` 需要该分支的RTC文件（`models/rtc.py` 及 `policy.py`、`pi0.py`、`transforms.py` 中的RTC部分，取自A800工作区）；截至2026-11-30这些改动在该分支上**尚未提交**。
+- 检查点：`/home/user/data-staging/jiayu/checkpoints/pi05_kitchen_bci_b300/b1024_1ep_20261116/10999`，配置名 `pi05_kitchen_bci_b300`。
+- `XLA_PYTHON_CLIENT_PREALLOCATE=false`，避免JAX预占75%显存；推理占约8 GB。
+
+```bash
+# 推理服务（BCI仓库根目录）
+OPENPI_PYTHON=/home/user/Projects/maniskill_myws/third_party/openpi/.venv/bin/python \
+OPENPI_SRC=/home/user/Projects/openpi-kitchen-bci/src XLA_PYTHON_CLIENT_PREALLOCATE=false \
+scripts/kitchen_smolvla.sh serve-openpi --checkpoint <10999目录> --config-name pi05_kitchen_bci_b300 --port 8001
+
+# 单次闭环rollout（仿真环境，不需要JAX）
+PYTHONPATH=$PWD KITCHEN_DATA_ROOTS=/home/user/data-staging/jiayu/BCI_DATA MUJOCO_GL=egl \
+.venv/bin/python -B -m integration.kitchen.vla.rollout --trajectory <L1 trajectory.h5> --output <新目录> \
+  --initial-seed 100000 --clock realtime --replan-remaining 15 --seconds 30 --video --audit
+```
+
+### 实测结果（检查点10999，本机RTX 5060 Ti）
+
+**离线（训练集真实帧，只证明输入映射、归一化和权重正确，不代表泛化）**：L1/R5/C05/D09各4个时刻共16次，50步动作块与专家动作的关节平均误差0.0044 rad（「保持不动」基线0.059 rad）。加载109秒（从NAS读12 GB），首次推理31秒（JIT编译），稳定0.20秒/次（含HTTP与图像编码）。
+
+**闭环（L1「把苹果放到托盘上」，训练从未见过的初态种子100000–100019，各20个）**
+
+评测判据为 `--criteria policy`（见下文「评测判据」），固定噪声：
+
+| 设置 | 成功 | 平均成功耗时 | 失败 |
+| --- | --- | --- | --- |
+| lockstep（等推理完再推进物理），`--replan-remaining 40` | **18/20** | 8.4秒 | 100001（放好后继续搬托盘）；100006（真实大力碰撞） |
+| realtime（25 Hz实时，无RTC），每约35帧换块（`--replan-remaining 15`） | **15/20** | 8.5秒 | 100004/100009/100010：在苹果旁抖动到30秒（关节方向反转约3000次）；100006同上；100001撞托盘把手163 N |
+
+- **`--criteria policy` 的两项放宽按实测设定**：
+  - 手指软限位容差2 mm→5 mm（手指行程50 mm的10%）。实测种子100001：张开的右手指压到苹果侧面，被推过张开限位2.6 mm、限位反力≤24 N（夹爪执行器额定40 N），0.24秒后自行恢复；2 mm容差在开局1.7秒就判失败，而当时还没开始抓。
+  - 「已放好」由2.0秒完全静止改为0.5秒「被托盘支撑+已松手+相对托盘速度≤0.1 m/s」，不再要求角速度为零、也不要求绝不碰触。实测种子100004：苹果在托盘左半边静止0.68秒后策略又合爪碰了一下，2.0秒窗口永远是0；放宽后能识别为放好（该种子随后仍因继续搬托盘而超时）。
+  - 改动只在 `vla/criteria.py`，仅用于策略推理；采集与重放校验仍用原来的严格判据（`validation/quality.py`、`speed_stress.Audit`），不受影响。物体完全在托盘内沿之内、食物在自带容器内等检查保持不变。
+- **仍保留的严格项**：放宽后的接触力审计（有意接触160 N、普通接触60 N、实测TCP 0.6 m/s、渗透12 mm）。种子100006在开局1.52秒把苹果压到164–200 N并穿透22 mm，用记录模式跑到底也失败，是真实的过大外力，不应放宽。
+- **真实存在的指令遵循失败**：lockstep下种子100001把苹果放好后又合爪碰它，随后**双臂抓起托盘往用户方向搬**（D01「再送到用户」的下一阶段），30秒超时仍不满足「放在托盘上」。L1的指令恰是D01粗指令的前半句、也与D01第一阶段细指令相同；专家L1松手后夹爪一直张开、不再合上。realtime下100004/100009/100010的30秒超时是同类表现（在苹果旁反复尝试）。
+- **无RTC的代价**：realtime每约35帧换块时，约3000次关节方向反转集中在苹果附近，3/20因此超时；lockstep为18/20。这是目前最值得改进的地方（RTC或时间集成），比继续调判据更有效。
+- realtime模式推理跟得上：下溢0帧、调度延迟p95约4 ms、观测到执行约241 ms（约6帧）。
+- 诊断轨迹（逐帧物体位姿、托盘支撑、夹爪接触、手指关节、左腕视频）与视频在 `/home/user/data-staging/jiayu/BCI_DATA/pi05_b1024_1ep_10999_eval/`。
+
+**评测判据（`vla/criteria.py`）**
+
+| 项目 | expert（采集/重放，不变） | policy（推理评测，默认） |
+| --- | --- | --- |
+| 托盘判定窗口 | 2.0 秒 | 0.5 秒 |
+| 托盘判定条件 | 支撑+静止+不碰夹爪（≤0.05 m/s、≤0.02 rad/s） | 支撑+已松手+相对托盘≤0.10 m/s |
+| 手指软限位容差 | 2 mm | 5 mm |
+| 接触力、TCP速度、渗透 | 放宽审计原值 | 同左（不放宽） |
+
+### 执行方式与RTC（2026-11-17）
+
+π0.5每次推理给出50帧（2秒）动作块，部署时每块执行多少帧、物理是否等推理，由 `--clock` 决定：
+
+- `realtime`：物理按真实25 Hz推进，推理在后台进行；当前块剩余 `--replan-remaining` 帧时请求下一块，推理期间物理不停，下溢时保持当前位置。
+- `lockstep`：推理期间物理暂停，其余同realtime（因此「延迟」是推理期间本应消耗掉的帧数，不是真实时间）。
+- `sync`（receding horizon，配合 `--execution-chunk N`）：当前块执行完N帧后才观测、推理（物理暂停），新块从第0帧开始执行N帧。这就是「推理50块、只执行N块、执行完再推理」。
+- `--rtc`：openpi的GUIDED实时分块，服务端保存上一块（模型空间），客户端回传 `chunk_id`、已执行帧数和推理延迟，新块的前缀被引导与正在执行的旧块衔接。
+
+**L1 20种子（100000–100019，`--criteria policy`，训练刚度、训练垫面摩擦0.9）**
+
+| 设置 | 成功 |
+| --- | --- |
+| lockstep，`--replan-remaining 40` | 18/20 |
+| realtime，`--replan-remaining 15` / 加RTC | 15/20 / 16/20 |
+| sync，执行10帧 / 加RTC | 2/20 / 2/20 |
+| sync，执行25帧 / 加RTC | 17/20 / 17/20 |
+| sync，执行50帧 | 17/20 |
+| lockstep，垫面摩擦2.0 | 16/20 |
+| lockstep+RTC，单向摩擦（上提3.0/下压0.3/其余0.9）/ 同设置摩擦0.9对照 | 17/20 / 17/20 |
+
+- **执行10帧几乎全败的原因是数据而不是RTC**：专家L1在合爪前有约28帧静止（中位28，p10 26，p90 29），模型每次规划的合爪时刻都在20–27帧之后；每块只执行10帧时，合爪永远落在没执行的部分，「夹爪闭合被无限推迟」。执行25帧以上才能稳定抓取。
+- RTC在sync执行25帧下没有可测收益（17→17），realtime下+1；垫面摩擦加大、单向摩擦都没有提高成功率（苹果滑落的真正原因是夹持力小，见下节）。当前推荐 `--clock sync --execution-chunk 25`。
+
+### 新初态种子与准备阶段（2026-11-19）
+
+用训练时录制的初态评测等于考原题，所以评测一律用训练清单里没有的新种子（批量驱动会核对训练清单，重叠就拒绝运行）。按任务的准备阶段分两种：
+
+- **准备只是1秒初始静置**（L1、L2、R5及除D03外的复合任务）：`reset(seed)` + 500子步，与采集逐比特一致。
+- **准备阶段由机器人执行**（R1–R4开门/放餐/关门，B1装托盘）：调用采集时同一个 `KitchenExpert.prepare(case)`，运动配置与训练批次相同（`faster`），在普通控制器下执行，不缩短、不瞬移；准备完成后再放宽4倍并启用审计，与direct-fast采集顺序相同。用训练时录过的种子核对：R1汉堡(320)、R2热狗(440)、R3空炉(480)、R3热狗(508)、R4汉堡(522)、B1苹果+汉堡(703)、B1香蕉(691)，完整积分状态与控制周期计数都与录制初态**逐比特相同**。
+- 准备失败的种子记为 `PREPARATION_FAILED`（rollout退出码3），没有执行任何策略动作，不算策略失败；目前 `evaluate_cases.py`/`long_eval.py` 会把它记成ERROR，需要单独看。
+- D03的准备（从炉内取餐）仍只支持录制初态。
+- 复合任务只判最终状态（策略没有阶段跟踪器）加托盘倾斜；`--prompt` 可替换整条指令，`--stage-prompt` 可按阶段逐条下达细指令（阶段完成判据第一次满足时切换），尚未做成规模评测。
+
+**长任务（种子200000–200004，`sync`执行25帧，夹爪x2+开口补偿，`--guard-mode record`，每个180秒）**：D01苹果 5/5，D06苹果+汉堡 1/5，C07苹果+汉堡 0/5，D08苹果+汉堡 0/5，D09苹果+汉堡 0/4（该批在24/25处中断）。含加热阶段的任务全部失败；此前realtime复合任务探针中见过跳过加热阶段的现象，本批视频尚未逐条分析。
+
+**原子任务正式评测（8个原子任务×20次）尚未完成**：2026-11-19准备开跑时，本机内存出现页缓存损坏，权重经系统缓存读出的内容每次不同（文件本身经直读与OSS上传时的CRC64比对全部正确），推理服务加载失败，评测暂停。2026-11-30复查，之前出错的4个分片经缓存连续两次读取均与OSS一致。
+
+### 夹爪刚度与状态尺度（2026-11-17）
+
+**问题**：模型的16维状态里没有力通道，第8/16维是实测的指间开口 `*_gripper_width_m`（`lerobot_export.py:18`，采集时由 `gripper.fingertip_gap()` 量实际指尖网格间隙）。苹果在MuJoCo里是软接触、会被压出压痕，所以伺服刚度会间接改变这个开口：训练集全部3,927条episode里，L1苹果的开口集中在**68.1–68.4 mm**（508万采样点几乎同一列），而刚度提高后模型读到更小的值，就进入了训练分布之外。
+
+**依据**（同种子100005，`--clock sync --execution-chunk 25`）：
+
+| 刚度 | 夹持时开口 | 垫面法向力 | 结果 |
+| --- | --- | --- | --- |
+| x1（训练，1 N/mm） | 68.5 mm | 4.1 N | 229帧完成搬运 |
+| x3 | 66.9 mm | 10.8 N（瞬时0.8–22 N） | 抬起56 mm后又放回桌面，20秒原地重夹 |
+
+x3那次失败**不是打滑**：苹果相对夹爪全程漂移0.4 mm，是模型读到陌生开口后自己放弃。
+
+**补偿**（`vla/observation.py: GapCorrection`，默认开启）：`reported_gap = gap + max(0, F_pad − 4 N) / 5.7`（mm），垫面力做5帧指数平滑。5.7 N/mm是闭环标定值——静态探针量到的几何压痕是3.03 N/mm，闭环里额外叠加了策略自己调夹持目标造成的开口变化。松手时（无力）与x1下（力≈4 N）补偿量都为零，可随时用 `--no-state-gap-correction` 对比原始值。
+
+**20种子对比**（L1，种子100000–100019，`sync --execution-chunk 25`，`--criteria policy`）：
+
+| 配置 | 成功 | 平均成功耗时 | 中位峰值接触力 |
+| --- | --- | --- | --- |
+| x1（训练刚度，不补偿） | 17/20 | 8.7 s | 14 N |
+| **x2 + 补偿（当前默认）** | **19/20** | 8.3 s | 11 N |
+| x2（不补偿） | 19/20 | 8.3 s | 11 N |
+| x3（不补偿） | 13/20 | 9.1 s | 18 N |
+| x3 + 补偿 | 14/20 | 9.7 s | 23 N |
+| x5 | 3/20 | 7.7 s | 24 N |
+
+结论：
+
+- 补偿在x3下救回100005（13→14/20），证明开口尺度确实是失败原因之一，但**只能解释一部分**；x3的其余失败仍是「夹住、抬起、不往托盘放」。
+- 补偿在x2下不改变结果（19/20，同一个失败种子100011），因此默认二者同时开启：x2已经是最优点，补偿让它对刚度变化更稳，同时当作诊断开关保留。
+- 继续加大刚度会让模型面对越来越不熟悉的物理，状态补偿只能抵消其中一部分。**x2是上限，不要再往上加。**
+- x2唯一的失败种子100011是开局1.68秒把苹果压到164 N的真实过大外力，属于另一类问题，不应靠调软硬解决。
+- 这些都是仿真侧评测设置；训练数据在1 N/mm下录制，真实FR3不存在「调伺服刚度」这个操作。
+
+### 尚未实现 / 已知边界
+
+- **RTC依赖openpi本地分支上未提交的文件**（见「本机推理环境」）；在别的机器上需要先把那些RTC改动提交并同步。
+- 20个种子的成功率仍不是论文级指标；原子任务8×20正式评测尚未完成，复合任务每个只有5个种子。
+- 没有指令遵循指标（「多做了下一阶段」，如L1放好后继续搬托盘），复合任务也没有阶段级成功率。
+- 批量驱动把 `PREPARATION_FAILED` 记为ERROR，未与真正的接口错误分开统计。
+- **验证层级**：代码级（`integration/kitchen/tests` 251项通过，含后端全链路桩测试、噪声可复现、速度限制同步、审计模式、开口补偿与receding horizon测试）；仿真级（以上各表，初态复现为逐比特核对）；真机：未涉及。
