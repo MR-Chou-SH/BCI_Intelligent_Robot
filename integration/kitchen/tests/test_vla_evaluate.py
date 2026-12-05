@@ -70,6 +70,38 @@ class BatchEvaluationTests(unittest.TestCase):
             identity = batch.training_identity(checkpoint, [10000])
             self.assertEqual(identity['training_seeds'], [7])
 
+    def test_checkpoint_and_trajectory_motion_limits_must_match(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            checkpoint, dataset = root/'checkpoint', root/'dataset'
+            checkpoint.mkdir(); dataset.mkdir()
+            source = root/'trajectory.h5'
+            replace_json(root/'report.json', {'seed': 7, 'initialization_profile': 'research',
+                                              'verification': {'sha256': 'source'},
+                                              'direct_fast': {'time_compression': 4.},
+                                              'postprocessing': {'status': 'DIRECT_FAST'}})
+            replace_json(dataset/'kitchen_export.json', {'source_episodes': [
+                {'source': str(source), 'source_sha256': 'source'}]})
+            contract = {'dataset': str(dataset), 'camera': camera_rig()['views'][0]['camera'],
+                        'camera_rig': camera_rig(), 'motion_limits_scale': 1.}
+            replace_json(checkpoint/'kitchen_policy.json', contract)
+            (checkpoint/'model.safetensors').write_bytes(b'fake-model-for-boundary-tests')
+            with self.assertRaisesRegex(ValueError, 'motion limits'):
+                batch.training_identity(checkpoint, [10000], source)
+            contract['motion_limits_scale'] = 4.
+            replace_json(checkpoint/'kitchen_policy.json', contract)
+            identity = batch.training_identity(checkpoint, [10000], source)
+            self.assertEqual(identity['motion_limits_scale'], 4.)
+            self.assertEqual(identity['trajectory_motion_limits_scale'], 4.)
+            # A 4x checkpoint may run a 1x template: limits are caps, so the
+            # ordinary actions are still reproduced without clipping.
+            replace_json(root/'report.json', {'seed': 7, 'initialization_profile': 'research',
+                                              'verification': {'sha256': 'source'},
+                                              'postprocessing': {'status': 'ORIGINAL_FALLBACK',
+                                                                 'settings': {'mode': 'adaptive'}}})
+            identity = batch.training_identity(checkpoint, [10000], source)
+            self.assertEqual(identity['trajectory_motion_limits_scale'], 1.)
+
     def test_multiple_seeds_share_one_folder_and_resume_does_not_execute_again(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp); source = root/'trajectory.h5'; source.write_bytes(b'raw')

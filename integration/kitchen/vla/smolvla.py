@@ -17,7 +17,7 @@ def load(checkpoint, device, *, rtc=False, horizon=10):
     if config.adapt_to_pi_aloha or config.use_delta_joint_actions_aloha:
         raise ValueError('Kitchen expects absolute joint targets, not ALOHA transforms')
     if config.output_features['action'].shape != (16,):
-        raise ValueError('Use a Kitchen-finetuned 16D checkpoint, not an unadapted base policy')
+        raise ValueError('Use a Kitchen-adapted 16D checkpoint with its action/normalization contract')
     from .images import camera_rig, active_views
     contract = json.loads((Path(checkpoint)/'kitchen_policy.json').read_text())
     rig = camera_rig(contract.get('camera_rig', contract['camera']))
@@ -41,6 +41,7 @@ class SmolBackend:
         self.contract = json.loads(contract.read_text())
         from integration.kitchen.data.files import digest
         self.metadata = {**self.contract, 'backend': 'smolvla', 'rtc_enabled': rtc,
+                         'motion_limits_scale': float(self.contract.get('motion_limits_scale', 1.)),
                          'prediction_horizon': self.policy.config.chunk_size,
                          'rtc_execution_horizon': horizon, 'denoising_steps': self.policy.config.num_steps,
                          'checkpoint': str(Path(checkpoint).resolve()),
@@ -74,6 +75,14 @@ class SmolBackend:
             kwargs = {'prev_chunk_left_over': prefix,
                       'inference_delay': min(delay, extent),
                       'execution_horizon': min(extent, max(self.horizon, delay+1))}
+        sampling = request.get('sampling')
+        if sampling is not None:
+            from .sampling import sampling_parameters
+            seed, scale = sampling_parameters(sampling)
+            generator = torch.Generator(device=self.device).manual_seed(seed)
+            kwargs['noise'] = torch.randn(
+                (1, self.policy.config.chunk_size, self.policy.config.max_action_dim),
+                generator=generator, device=self.device, dtype=torch.float32) * scale
         # RTC uses autograd for guidance inside denoise_step; do not use inference_mode.
         with torch.no_grad():
             original = self.policy.predict_action_chunk(batch, **kwargs)

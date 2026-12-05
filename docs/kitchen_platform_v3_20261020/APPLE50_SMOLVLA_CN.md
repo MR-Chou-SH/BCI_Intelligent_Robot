@@ -26,8 +26,11 @@ research初态保持左水果/右主食；当前范围为对象组在参考位�
 ```bash
 bash scripts/kitchen_smolvla.sh replay \
   --manifest "$APPLE_RUN/collection/manifest.json" --expected-episodes 50 \
-  --output "$APPLE_RUN/replay"
+  --output "$APPLE_RUN/replay_c512" \
+  --camera-rig integration/kitchen/vla/cameras_c512.json
 ```
+
+**SmolVLA 必须用 512×512 图像**：`cameras_c512.json` 是 C 全景＋左腕、2×512²。默认的 `cameras_left.json` 是 224×224 三视角（给 π0.5），而 SmolVLM 的 SigLIP 在 512 预训练、connector 按 4 做 pixel-shuffle，224 的 14×14 patch 网格会直接报错，训练入口也会拒绝非 64 倍数的数据。改相机后必须换新输出目录（封存的 sidecar 绑定相机配置）。
 
 这一步与旧`render`不同：独立恢复完整初态，执行记录的关节/夹爪动作，以500Hz推进物理，每25Hz在下一动作执行前读取实测本体状态，并渲染同一时刻的C全景和左腕RGB。过程中不注入记录的中间qpos，不做状态纠偏，不调用规划器/学习策略。仅用H5关键状态对比重放误差及检查原专家任务是否仍成功。
 

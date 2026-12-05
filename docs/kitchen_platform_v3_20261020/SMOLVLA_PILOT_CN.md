@@ -27,7 +27,7 @@ GPU 检查须区分沙箱和主机：本机沙箱内 `nvidia-smi`/CUDA 不可用
 
 保持原始 H5 不变。从匹配模型的 H5 每个动作前关键状态离线渲染25Hz真实图像，记录图像 tick、每文件 SHA256、源 H5 SHA256 和相机配置，再在学习环境转换为真正 LeRobot 数据。当前使用 image feature，避免额外视频编码/解码依赖；不是黑图、占位帧或4倍速审核视频。Unity 以后可实现同样的图像 sidecar 契约。
 
-第一轮历史模型使用固定 `v3_oblique` 单视角。用户确认 C 后，默认曾改为正对工作台的高位近景 C＋左腕，均为512×512（现保存为 `integration/kitchen/vla/cameras_c512.json`）。2026-11-13 起默认改为 `v3_vla224`：224×224 的55°正面俯视全局视角（全部任务元素在画面内，上下黑边）＋左腕224×224；2026-11-14起右腕224×224也默认启用（右臂负责微波炉/主食、B1双臂送餐，右臂操作时左腕画面静止），共三路；训练按相机尺寸设置 `resize_imgs_with_padding`，224 数据无需再缩放。训练、推理必须使用同一配置；checkpoint 保存 `kitchen_policy.json`，服务端拒绝不匹配相机。旧数据和旧模型保留，使用新相机需要重新导出并训练。
+第一轮历史模型使用固定 `v3_oblique` 单视角。用户确认 C 后，默认曾改为正对工作台的高位近景 C＋左腕，均为512×512（现保存为 `integration/kitchen/vla/cameras_c512.json`）。2026-11-13 起默认改为 `v3_vla224`：224×224 的55°正面俯视全局视角（全部任务元素在画面内，上下黑边）＋左腕224×224；2026-11-14起右腕224×224也默认启用（右臂负责微波炉/主食、B1双臂送餐，右臂操作时左腕画面静止），共三路。**2026-11-21 修正**：224 数据不能直接用于 SmolVLA——SmolVLM 的 SigLIP 在 512×512 预训练，connector 按 4 做 pixel-shuffle，要求渲染边长为 64 的倍数；224 会得到 14×14 patch 网格并使 `pixel_shuffle` 报错（`shape '[8,14,3,3072]' is invalid`）。SmolVLA 数据必须用 `cameras_c512.json` 重新 replay/export（C＋左腕，2×512²）；224 三视角数据留给 π0.5。训练入口会拒绝非 64 倍数的数据，而不是静默缩放。训练、推理必须使用同一配置；checkpoint 保存 `kitchen_policy.json`，服务端拒绝不匹配相机。旧数据和旧模型保留，使用新相机需要重新导出并训练。
 
 ### 多视角选取核查（2026-11-09）
 
@@ -123,6 +123,10 @@ bash scripts/kitchen_smolvla.sh rollout --trajectory "$SOURCE" \
 服务端`--execution-horizon`默认10，控制RTC前缀约束范围，不决定客户端执行步数；可减小，但实际使用`min(剩余前缀长度,max(设定值,上一轮延迟步数+1))`。例如推理耗时约6步时设5仍会提升到至少7步。服务端新加载模型的metadata记录预测步数、RTC horizon和去噪步数，已运行旧服务需重启后才包含新字段。
 
 追加`--audit`会汇总服务端/客户端延迟、观察→新目标应用时间、墙钟执行间隔、块替换分歧和25Hz关节速度差分加速度，不保存密集检查日志。RTX4060同一模型的30s实测：客户端稳态均值187ms/P95 201ms，执行间隔均值40.0ms，下溢0；但748/750帧限幅、模型动作仍明显不够平滑。[完整测量与口径](../development_log/2026-11-09-smolvla-latency-continuity.md)。
+
+## 执行限速与采集一致（2026-11-21）
+
+adaptive/direct-fast 示范是在 4× 放宽限速下录制的（关节 2.8 rad/s、TCP 0.48 m/s、夹爪 0.008 m/frame）。`rollout`/`evaluate` 现在从模板轨迹报告自动选择 scale（`--motion-scale auto`），`environment.py` 只对私有控制器应用同一套 `speed_stress.relax`，初态准备仍用普通限速；checkpoint 契约记录 `motion_limits_scale`，checkpoint 限速低于模板轨迹时拒绝执行（4× 模型可用 1× 模板，反向不行）。H5、replay、导出动作和训练目标均未改变，1× 数据行为逐位不变。见[开发日志](../development_log/2026-11-21-smolvla-motion-limit-sync.md)。
 
 ## 验证范围
 

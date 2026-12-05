@@ -1,0 +1,50 @@
+{
+  "schema": "kitchen_vla_camera_rig_v1",
+  "views": [
+    {
+      "key": "observation.images.camera1",
+      "role": "global",
+      "enabled": true,
+      "camera": {
+        "camera": "v3_front",
+        "width": 512,
+        "height": 512,
+        "position_world_m": [
+          -0.32,
+          -1.5,
+          1.85
+        ],
+        "lookat": [
+          -0.32,
+          -0.2,
+          0.85
+        ],
+        "fovy_deg": 48.0
+      }
+    },
+    {
+      "key": "observation.images.camera2",
+      "role": "left_wrist",
+      "enabled": true,
+      "camera": {
+        "camera": "left_wrist",
+        "width": 512,
+        "height": 512,
+        "zoom": 1.0,
+        "lookat": null
+      }
+    },
+    {
+      "key": "observation.images.camera3",
+      "role": "right_wrist",
+      "enabled": false,
+      "camera": {
+        "camera": "right_wrist",
+        "width": 512,
+        "height": 512,
+        "zoom": 1.0,
+        "lookat": null
+      }
+    }
+  ]
+}

@@ -100,7 +100,7 @@ OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 PYTHONUNBUFFERED=1 \
 1. **评测种子另留**：VLA评测使用100000以上的种子，与训练初态不重叠。
 2. **图像直接编码为视频**：现有离线渲染逐帧写PNG，此规模需改为直接编码视频后再导出LeRobot（视频特征），或在其他机器完成。H5可随时重新渲染。
 3. **训练时按任务类型加权**：原子任务只占约6%的帧，按帧均匀采样时原子技能曝光偏少。
-4. **推理限速同步**：高速直采数据需要在放宽后的限速下复现，评估VLA前必须同步`vla/environment.py`。
+4. **推理限速同步**：高速直采数据需要在放宽后的限速下复现，评估VLA前必须同步`vla/environment.py`。2026-11-21 已实现：rollout/evaluate 按模板轨迹自动应用 4× 采集限速，并在 checkpoint 契约中记录/校验 `motion_limits_scale`，见[开发日志](../development_log/2026-11-21-smolvla-motion-limit-sync.md)。
 5. **香蕉**：约1/12的初态规划失败，自动换种子重试，已计入时间估计；这些初态在数据中缺失。
 
 ## 模型侧：OpenPI能否处理长程任务（2026-11-14分析）

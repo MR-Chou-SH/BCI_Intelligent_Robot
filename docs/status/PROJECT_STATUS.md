@@ -1,8 +1,12 @@
 # Project Status
 
-Last updated: 2026-11-15
+Last updated: 2026-11-25
 
 ## Kitchen Linux / Task Collection Development
+
+2026-11-25 SmolVLA apple noise investigation completed: added an isolated 512px fruit/tray close-up plus left-wrist rig, explicit flow-noise seed/scale controls and optional zero-update checkpoint saving. Replayed 10 demonstrations, trained 300 steps at batch8 (272s), and bit-compared all 500 tensors against the cached base for the zero-update control. 162 fixed-observation chunks and 36 fresh-initial-state rollouts: 0/18 successes per model, no queue underruns. Short SFT reduces target-FK path RMS from 36–59cm to 3.5–6.8cm but does not yield a reliable expert; noise variants are not admitted as demonstrations. [Experiment and reproducibility](../kitchen_platform_v3_20261020/SMOLVLA_APPLE_NOISE_PROBE_CN.md).
+
+2026-11-21 SmolVLA execution limit sync: `rollout`/`evaluate` now reproduce the 4x private-controller limits used by adaptive/direct-fast collection (2.8 rad/s joint, 0.48 m/s TCP, 0.008 m/frame jaw, 60/160 N guard) instead of the default 0.7 rad/s. Scale is derived from the sealed collection report, recorded in the LeRobot export and checkpoint contract, and execution below the checkpoint's scale fails closed; initial-state preparation stays at ordinary limits. H5, replay, exported actions and the training objective are unchanged, and 1x data behaves bit-identically. 219 tests pass. No GPU inference was run in this session (sandbox). [Details](../development_log/2026-11-21-smolvla-motion-limit-sync.md).
 
 2026-11-16 B300 ready for pi0.5 training: fork branch cloned, dataset on CPFS (verified), pi05_base matches GCS; must use the team B300 settings (cuBLAS 12.9 venv, Triton GEMM off, fsdp=1). Sampling verified on the full data (repeats, shares, labels, coarse/fine 0.496/0.504, end-of-stage hold); stage-start fine-instruction supervision ~8.8x per sample. 4 GPUs batch 1024: 5.95 s/step (172 samples/s) -> 1 weighted epoch ~17.4 h, 2 epochs ~34.7 h. [Details](../kitchen_platform_v3_20261020/LEROBOT_PI05_CN.md).
 

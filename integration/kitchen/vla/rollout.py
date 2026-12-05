@@ -10,10 +10,11 @@ from .environment import PolicyEnvironment
 from .protocol import PolicyClient, ChunkBuffer
 
 
-def run(trajectory, output, client, *, seconds=60, clock='realtime', replan=40, timeout=120, guard=True, video=False, audit=False, camera_rig=None, initial_seed=None):
+def run(trajectory, output, client, *, seconds=60, clock='realtime', replan=40, timeout=120, guard=True, video=False, audit=False, camera_rig=None, initial_seed=None, motion_scale=None):
     output = Path(output)
     output.mkdir(parents=True, exist_ok=False)
-    env = PolicyEnvironment(trajectory, guard=guard, camera_rig=camera_rig, initial_seed=initial_seed)
+    env = PolicyEnvironment(trajectory, guard=guard, camera_rig=camera_rig, initial_seed=initial_seed,
+                            motion_scale=motion_scale)
     executor = ThreadPoolExecutor(max_workers=1)
     future = None
     encoder = None
@@ -41,6 +42,11 @@ def run(trajectory, output, client, *, seconds=60, clock='realtime', replan=40, 
         if performance:
             performance.add('observation_ms', (time.perf_counter()-captured_at)*1000)
         actions, model = client.infer(initial, reset=True)
+        expected_scale = (client.metadata or {}).get('motion_limits_scale')
+        actual_scale = getattr(env, 'motion_scale', None)
+        if expected_scale is not None and actual_scale is not None and actual_scale < float(expected_scale)-1e-9:
+            raise ValueError(f'Policy trained at motion limit scale {expected_scale}x, but the '
+                             f'evaluation trajectory applies only {actual_scale}x')
         buffer.merge(0, actions, model, 0)
         pending_observation, boundary = captured_at, True
         report['inferences'] += 1
@@ -128,6 +134,8 @@ def run(trajectory, output, client, *, seconds=60, clock='realtime', replan=40, 
         report.update(wall_seconds=time.perf_counter()-started, simulated_seconds=env.frame/25,
                       rate_limited_frames=env.rate_limited_frames, guard_violations=env.guard_violations,
                       final_success_error=env.last_success_error, quality=env.quality.report(),
+                      motion_scale=getattr(env, 'motion_scale', None),
+                      motion_limits=getattr(env, 'motion_limits', None),
                       policy=getattr(client, 'metadata', None))
         report['action_limits'] = env.action_limits.report()
         executor.shutdown(wait=True, cancel_futures=True)
@@ -163,13 +171,24 @@ def main():
     parser.add_argument('--video', action='store_true', help='Record actual25fps simulation frames, playback1x')
     parser.add_argument('--audit', action='store_true', help='Summarize inference latency, scheduling and motion continuity')
     parser.add_argument('--camera-rig', type=Path, help='Rig JSON, must match checkpoint; default 224x224 v3_vla224 global + left wrist; cameras_c512.json for view-C checkpoints')
+    parser.add_argument('--motion-scale', default='auto',
+                        help='Controller limit scale during execution (1-4); auto follows the source trajectory report')
     parser.add_argument('--initial-seed', type=int, help='L1 only: evaluate a fresh research reset, not the recorded training initial state')
     args = parser.parse_args()
     if (args.seconds <= 0 or args.timeout <= 0 or not 1 <= args.replan_remaining < 50
             or args.initial_seed is not None and not 0 <= args.initial_seed < 2**32):
         parser.error('Invalid positive rollout budget/replan threshold')
+    if args.motion_scale == 'auto':
+        motion_scale = None
+    else:
+        try:
+            motion_scale = float(args.motion_scale)
+        except ValueError:
+            parser.error('--motion-scale must be auto or a number in [1,4]')
+        if not 1. <= motion_scale <= 4.:
+            parser.error('--motion-scale must be auto or a number in [1,4]')
     report = run(args.trajectory, args.output, PolicyClient(args.host, args.port, args.timeout),
-                 seconds=args.seconds, clock=args.clock, replan=args.replan_remaining, timeout=args.timeout, video=args.video, audit=args.audit, camera_rig=args.camera_rig, initial_seed=args.initial_seed)
+                 seconds=args.seconds, clock=args.clock, replan=args.replan_remaining, timeout=args.timeout, video=args.video, audit=args.audit, camera_rig=args.camera_rig, initial_seed=args.initial_seed, motion_scale=motion_scale)
     print(json.dumps(report))
     return 0 if report['task_success'] else 1
 

@@ -3,8 +3,9 @@ import argparse
 import json
 from pathlib import Path
 import numpy as np
-from integration.kitchen.data.files import digest
+from integration.kitchen.data.files import digest, read
 from integration.kitchen.data.lerobot_export import policy_episode, features, episode_views, plan
+from .motion_limits import source_scale
 
 
 def trajectory_paths(trajectories=None, manifest=None):
@@ -59,6 +60,14 @@ def export(paths, sidecar, output, repo_id, level='coarse'):
     if output.exists():
         raise FileExistsError('Use a new dataset directory')
     description = plan(paths, level)
+    # Execution limits must follow how the demonstrations were recorded. The
+    # recorded actions are not changed; only this contract value is added.
+    # Limits are caps, so every sample is reproducible under the largest scale
+    # in the batch; a rare adaptive fallback to the 1x backup is still executable.
+    scales = sorted({source_scale(read(p.with_name('report.json'))) for p in paths})
+    description['motion_limits_scale'] = scales[-1]
+    if len(scales) > 1:
+        description['motion_limits_scales'] = scales
     images = json.loads(sidecar.read_text())
     if images['schema'] not in ('kitchen_rgb_sidecars_v1', 'kitchen_rgb_sidecars_v2') or images['fps'] != 25:
         raise ValueError('Unsupported image contract')

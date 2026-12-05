@@ -13,6 +13,7 @@ from integration.kitchen.data.files import digest, read, replace_json
 from integration.kitchen.launch import ROOT, run_path
 from .dataset import trajectory_paths
 from .images import camera_rig
+from .motion_limits import scale_for
 
 SCRIPT = ROOT/'scripts/kitchen_smolvla.sh'
 
@@ -32,8 +33,8 @@ def stop_process(process):
         process.wait(timeout=5)
 
 
-def training_identity(checkpoint, seeds):
-    """Obtain actual training seeds from the checkpoint's dataset provenance."""
+def training_identity(checkpoint, seeds, source=None):
+    """Obtain actual training seeds and execution limits from checkpoint provenance."""
     contract = read(checkpoint/'kitchen_policy.json')
     description_path = Path(contract['dataset'])/'kitchen_export.json'
     description = read(description_path)
@@ -48,9 +49,17 @@ def training_identity(checkpoint, seeds):
     if overlap:
         raise ValueError(f'Evaluation seeds occur in training: {sorted(overlap)}')
     files = {p.name: digest(p) for p in sorted(checkpoint.iterdir()) if p.is_file()}
-    return {'training_seeds': sorted(training_seeds), 'dataset_export_sha256': digest(description_path),
-            'checkpoint_files': files, 'model_sha256': files['model.safetensors'],
-            'camera_rig': camera_rig(contract.get('camera_rig', contract['camera']))}
+    identity = {'training_seeds': sorted(training_seeds), 'dataset_export_sha256': digest(description_path),
+                'checkpoint_files': files, 'model_sha256': files['model.safetensors'],
+                'motion_limits_scale': float(contract.get('motion_limits_scale', 1.)),
+                'camera_rig': camera_rig(contract.get('camera_rig', contract['camera']))}
+    if source is not None:
+        recorded = scale_for(Path(source).with_name('report.json'))
+        if identity['motion_limits_scale'] < recorded:
+            raise ValueError(f"Checkpoint motion limits {identity['motion_limits_scale']}x are below "
+                             f"the evaluation trajectory {recorded}x")
+        identity['trajectory_motion_limits_scale'] = recorded
+    return identity
 
 
 def trial(command, directory, seed, model_sha, timeout):
@@ -120,7 +129,7 @@ def evaluate(args):
     if data['task']['task'] != 'L1' or read(source.with_name('report.json'))['initialization_profile'] != 'research':
         raise ValueError('Batch fresh-state evaluation currently requires research L1')
     seeds = list(range(args.seed_start, args.seed_start+args.episodes))
-    identity = training_identity(checkpoint, seeds)
+    identity = training_identity(checkpoint, seeds, source)
     output = args.output or run/f'eval_batch_{datetime.now():%Y%m%d_%H%M%S_%f}'
     plan = {'schema': 'kitchen_policy_batch_plan_v1', 'source': str(source), 'source_sha256': digest(source),
             'checkpoint': str(checkpoint), 'seeds': seeds, 'seconds': args.seconds, 'clock': args.clock,
@@ -171,7 +180,8 @@ def evaluate(args):
                         '--initial-seed', str(seed), '--output', str(directory),
                         '--host', args.host, '--port', str(args.port), '--seconds', str(args.seconds),
                         '--clock', args.clock, '--replan-remaining', str(args.replan_remaining),
-                        '--camera-rig', str(output/'camera_rig.json')]
+                        '--camera-rig', str(output/'camera_rig.json'),
+                        '--motion-scale', f'{float(identity.get("motion_limits_scale", 1.)):g}']
                     if args.video:
                         command.append('--video')
                     if args.audit:

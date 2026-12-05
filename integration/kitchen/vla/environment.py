@@ -16,10 +16,12 @@ from .observation import robot_state
 from .images import CameraRig
 from .protocol import rgb_encode
 from .action_limits import ActionLimits
+from .motion_limits import source_scale, apply as apply_motion_limits, filter_violations
 
 
 class PolicyEnvironment:
-    def __init__(self, trajectory, *, render=True, guard=True, camera_rig=None, initial_seed=None):
+    def __init__(self, trajectory, *, render=True, guard=True, camera_rig=None, initial_seed=None,
+                 motion_scale=None):
         import json
         trajectory = Path(trajectory)
         ep = policy_episode(trajectory)
@@ -46,7 +48,12 @@ class PolicyEnvironment:
                     if not reply['ok']:
                         raise RuntimeError(f'Policy initial preparation failed: {reply}')
             self.initial_seed = initial_seed
-            self.action_limits = ActionLimits(self.platform.scene)
+            # Initial preparation above keeps the ordinary limits, exactly like
+            # collection. Only the recorded task ran under the relaxed limits.
+            self.motion_scale = source_scale(report) if motion_scale is None else float(motion_scale)
+            self.motion_limits = apply_motion_limits(self.platform.controller, self.motion_scale)
+            self.action_limits = ActionLimits(self.platform.scene,
+                                              jaw_step=self.motion_limits['jaw_tendon_m_per_frame'])
             validate_initial(self.platform.controller, self.case)
             self.quality = ExpertQuality(self.platform)
             self.quality.start(self.case['task'])
@@ -84,7 +91,8 @@ class PolicyEnvironment:
         self.action_limits.measured()
         self.frame += 1
         if self.guard:
-            violations = controller.contact_guard.inspect()
+            violations = filter_violations(controller.contact_guard.inspect(),
+                                           self.motion_limits, self.platform.scene.model)
             if violations:
                 self.guard_violations.extend(violations)
                 controller.hold('VLA_MEASURED_GUARD')

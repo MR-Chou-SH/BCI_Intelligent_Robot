@@ -22,6 +22,10 @@ def main():
     parser.add_argument('--learning-rate', type=float, default=1e-4)
     parser.add_argument('--seed', type=int, default=0)
     parser.add_argument('--save-every', type=int, default=1000)
+    parser.add_argument('--save-initial', action='store_true',
+                        help='Save a zero-update control with the target robot contract and dataset statistics')
+    parser.add_argument('--num-workers', type=int, default=2,
+                        help='DataLoader decode workers; 0 decodes in the main process')
     args = parser.parse_args()
     import torch
     from torch.utils.data import DataLoader
@@ -32,8 +36,8 @@ def main():
     from lerobot.configs import PolicyFeature, FeatureType, PreTrainedConfig
     if args.device == 'cuda' and not torch.cuda.is_available():
         raise RuntimeError('CUDA unavailable in this process. Check outside sandbox; CPU fallback is never automatic.')
-    if args.steps < 1 or args.batch_size < 1 or args.save_every < 1:
-        parser.error('Training budgets must be positive')
+    if args.steps < 1 or args.batch_size < 1 or args.save_every < 1 or not 0 <= args.num_workers <= 8:
+        parser.error('Training budgets must be positive and workers in [0,8]')
     if args.output.exists():
         raise FileExistsError('Use a fresh training output; no automatic overwrite')
     torch.manual_seed(args.seed)
@@ -57,10 +61,25 @@ def main():
     config.freeze_vision_encoder, config.train_expert_only, config.train_state_proj = True, True, True
     config.adapt_to_pi_aloha = config.use_delta_joint_actions_aloha = False
     config.load_vlm_weights = False  # The SmolVLA checkpoint already contains its backbone.
+    # SmolVLM's SigLIP encoder is pretrained at 512x512 and its connector
+    # pixel-shuffles by 4, so the render side must be a multiple of 64
+    # (side/16 patches must divide by 4). A 224 view gives a 14x14 grid and
+    # fails in pixel_shuffle; such data must be re-rendered, never upscaled here.
     config.resize_imgs_with_padding = (c['height'], c['width'])
+    if any(side % 64 for side in config.resize_imgs_with_padding):
+        raise ValueError(f'SmolVLA needs images rendered at a multiple of 64; got '
+                         f'{c["height"]}x{c["width"]}, re-render with cameras_c512.json')
     config.rtc_config = None  # RTC is inference-time guidance, not a different training objective.
     ds = LeRobotDataset(args.repo_id, root=args.dataset, video_backend='pyav',
                         delta_timestamps={'action': [i/25 for i in range(config.chunk_size)]})
+    # Decoding two 512x512 images per frame dominates a step at batch8. Start
+    # the workers before CUDA is initialized so forked workers never inherit a
+    # GPU context; 0 keeps the old in-process behaviour.
+    loader = DataLoader(ds, batch_size=args.batch_size, shuffle=True,
+                        num_workers=args.num_workers, pin_memory=args.device == 'cuda',
+                        persistent_workers=args.num_workers > 0,
+                        prefetch_factor=2 if args.num_workers > 0 else None)
+    iterator = iter(loader)
     policy = SmolVLAPolicy.from_pretrained(args.base, config=config).to(args.device)
     import copy
     import numpy as np
@@ -73,8 +92,6 @@ def main():
     params = [p for p in policy.parameters() if p.requires_grad]
     # Keep trainable/master weights fp32; autocast only affects compute activations.
     optimizer = torch.optim.AdamW(params, lr=args.learning_rate, weight_decay=1e-10)
-    loader = DataLoader(ds, batch_size=args.batch_size, shuffle=True, num_workers=0)
-    iterator = iter(loader)
     args.output.mkdir(parents=True)
     losses = []
     started = time.perf_counter()
@@ -87,8 +104,13 @@ def main():
             'schema': 'kitchen_smolvla_policy_v1', 'fps': 25, 'camera': c, 'camera_rig': rig,
             'action': 'absolute left7/opening_ratio/right7/opening_ratio',
             'state': 'measured left7/width_m/right7/width_m',
+            'motion_limits_scale': float(description.get('motion_limits_scale', 1.)),
             'dataset': str(args.dataset.resolve()), 'step': step,
+            'base_checkpoint': args.base, 'task_parameter_updates': step,
+            'target_dataset_statistics_used': True,
             'normalization': 'float64 population statistics; joint_std_floor=.001rad; opening_floor=.001ratio; width_floor=.0001m'}, indent=2)+'\n')
+    if args.save_initial:
+        save(0)
     policy.train()
     for step in range(1, args.steps+1):
         try:
