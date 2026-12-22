@@ -108,8 +108,11 @@ def run(status_file=None, auto=False):
                 add_device_visuals(viewer.user_scn, m, d, devices.snapshot())
                 viewer.user_scn.flags[mujoco.mjtRndFlag.mjRND_SHADOW] = False
                 viewer.user_scn.flags[mujoco.mjtRndFlag.mjRND_REFLECTION] = False
-                water_text = "ON" if devices.snapshot()["water_on"] else "OFF"
-                heat_text = f"HEATING {max(0., HEAT_DURATION_S - devices.heat_seconds):.2f}s" if devices.heating else "OFF"
+                snap = devices.snapshot()
+                water_text = ("ON (CLEANED)" if snap["cleaned"] else "ON (WASHING)") if snap["water_on"] else (
+                    "OFF (CLEANED)" if snap["cleaned"] else "OFF")
+                heat_text = (f"HEATING {max(0., HEAT_DURATION_S - devices.heat_seconds):.2f}s" if devices.heating else
+                             ("DONE (GREEN)" if snap["heated"] else "OFF"))
             # set_texts and sync acquire the viewer mutex internally.
             viewer.set_texts([(mujoco.mjtFontScale.mjFONTSCALE_150, mujoco.mjtGridPos.mjGRID_TOPLEFT,
                 "DEVICE PREVIEW (not recorded)\n1 overview | 2 faucet | 3 microwave\nF8 water | F9 heat 2s | F10 auto demo",

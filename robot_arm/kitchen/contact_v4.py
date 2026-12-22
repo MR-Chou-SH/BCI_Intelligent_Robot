@@ -4,6 +4,58 @@ from __future__ import annotations
 import math
 import mujoco
 
+BASKET_SUPPORT_GEOMS = (
+    "basket_bottom",
+    "basket_groove_back",
+    "basket_groove_front",
+    "basket_groove_left",
+    "basket_groove_right",
+)
+# Keep solref timeconst=0.020 so static resting compliance (1.02 mm for banana) is
+# unchanged, while raising dampratio=1.6 and condim=6 rolling/torsional friction.
+BASKET_DAMPED_FRICTION = [1.4, .08, .06]
+BASKET_DAMPED_SOLREF = [.020, 1.6]
+BASKET_LINER_RGBA = [.30, .44, .49, 1.]
+BASKET_GROOVE_MARK_RGBA = [.23, .36, .41, 1.]
+
+
+def _apply_basket_cradle(spec):
+    """Add a concave perimeter groove dish and high-damping condim=6 anti-roll liner to the wash basket."""
+    basket = spec.body("basket")
+    bottom = spec.geom("basket_bottom")
+    bottom.condim = 6
+    bottom.priority = 1
+    bottom.friction = BASKET_DAMPED_FRICTION
+    bottom.solref = BASKET_DAMPED_SOLREF
+    common = dict(condim=6, priority=1, friction=BASKET_DAMPED_FRICTION,
+                  solref=BASKET_DAMPED_SOLREF, rgba=BASKET_LINER_RGBA)
+    # Perimeter inward-sloping concave dish ramps outside the UMI finger-jaw envelope
+    # (|y| >= 58 mm rear / 82 mm front, |x| >= 94 mm sides), inner edge submerged <0.3 mm below z=0.008.
+    rx_back = math.radians(15.)
+    rx_front = math.radians(-16.)
+    ry_right = math.radians(-18.)
+    ry_left = math.radians(18.)
+    for name, half, pos, quat in (
+        ("basket_groove_back", [.118, .028, .004], [0., .085, .0113],
+         [math.cos(rx_back / 2), math.sin(rx_back / 2), 0., 0.]),
+        ("basket_groove_front", [.118, .016, .004], [0., -.097, .0084],
+         [math.cos(rx_front / 2), math.sin(rx_front / 2), 0., 0.]),
+        ("basket_groove_right", [.015, .108, .004], [.108, 0., .0087],
+         [math.cos(ry_right / 2), 0., math.sin(ry_right / 2), 0.]),
+        ("basket_groove_left", [.015, .108, .004], [-.108, 0., .0087],
+         [math.cos(ry_left / 2), 0., math.sin(ry_left / 2), 0.]),
+    ):
+        basket.add_geom(name=name, type=mujoco.mjtGeom.mjGEOM_BOX,
+                        size=half, pos=pos, quat=quat, **common)
+    # Flush visual anti-slip cradle inlays marking the central fruit well (no protruding jaw obstacle).
+    basket.add_geom(name="basket_cradle_mark_center", type=mujoco.mjtGeom.mjGEOM_CYLINDER,
+                    size=[.038, .0004], pos=[0., 0., .0079], rgba=BASKET_GROOVE_MARK_RGBA,
+                    contype=0, conaffinity=0)
+    for idx, y_mark in enumerate((-.055, -.025, .035)):
+        basket.add_geom(name=f"basket_cradle_mark_rib_{idx}", type=mujoco.mjtGeom.mjGEOM_BOX,
+                        size=[.086, .0025, .0004], pos=[0., y_mark, .0079],
+                        rgba=BASKET_GROOVE_MARK_RGBA, contype=0, conaffinity=0)
+
 
 def _hull(spec, body_name, geom_name, rings, mass, color):
     vertices = []
@@ -37,6 +89,8 @@ def apply_contact_v4(spec, layout):
     add_jaw_coupling(spec, layout)
     if layout.get("contact_model") != "rigid_support_and_standoff_v4":
         return
+    if layout.get("basket_cradle") == "anti_roll_grooved_damped_v1":
+        _apply_basket_cradle(spec)
     if layout.get('apple_primitive') == 'equal_shape_sphere_v1':
         apple=spec.geom('apple_collision')
         if max(abs(float(r)-.035) for r in apple.size)>1e-12:
@@ -149,3 +203,7 @@ def apply_contact_v4(spec, layout):
         for geom in spec.geoms:
             if "meal_support_friction" in layout and geom.name in (meal+"_plate", meal+"_food", meal+"_foot"):
                 geom.friction = [float(layout["meal_support_friction"]), .02, .002]
+    if layout.get("fruit_textures") == "procedural_wash_textures_v1":
+        from .fruit_textures import FRUIT_TEXTURE_VERSION, apply_fruit_textures
+        assert FRUIT_TEXTURE_VERSION == "procedural_wash_textures_v1"
+        apply_fruit_textures(spec)

@@ -337,7 +337,7 @@ class PolicyEnvironment:
             raise RuntimeError(f'Policy initial reset failed: {reply}')
         started = self.platform.controller.tick
         expert = KitchenExpert(self.platform, client, wall_seconds=self.PREPARATION_WALL_SECONDS,
-                               motion_profile=self.PREPARATION_MOTION_PROFILE)
+                               motion_profile=self.PREPARATION_MOTION_PROFILE, funnel_profile="none")
         try:
             expert.prepare(self.case)
         except ExpertFailure as error:

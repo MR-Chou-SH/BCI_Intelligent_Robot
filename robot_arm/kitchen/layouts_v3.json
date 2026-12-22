@@ -12,6 +12,8 @@
       "apple_primitive": "equal_shape_sphere_v1",
       "tomato_primitive": "equal_shape_sphere_v1",
       "pear_support": "cylindrical_foot_v1",
+      "basket_cradle": "anti_roll_grooved_damped_v1",
+      "fruit_textures": "procedural_wash_textures_v1",
       "button_mount": "recessed_sidewall_pocket_v1",
       "meal_carrier": "raised_burger_carry_bar_v3",
       "hotdog_carrier": "raised_hotdog_carry_bar_v1",

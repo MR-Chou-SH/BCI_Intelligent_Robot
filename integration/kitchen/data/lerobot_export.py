@@ -57,16 +57,31 @@ def policy_episode(path):
         if first<last:segments.append({**segment,'export_start':int(first),'export_end':int(last)})
     if not segments or segments[0]['export_start']!=0 or segments[-1]['export_end']!=len(ticks):
         raise ValueError('Language does not cover export grid')
-    return {'state':state,'action':action,'ticks':ticks,'segments':segments,'annotation':annotation,
+    atomic_segments=[]
+    for segment in annotation.get('atomic_segments', annotation['fine_segments']):
+        first,last=np.searchsorted(raw_indices,[segment['start_step'],segment['end_step']],side='left')
+        if first<last:atomic_segments.append({**segment,'export_start':int(first),'export_end':int(last)})
+    if not atomic_segments or atomic_segments[0]['export_start']!=0 or atomic_segments[-1]['export_end']!=len(ticks):
+        raise ValueError('Atomic language does not cover export grid')
+    return {'state':state,'action':action,'ticks':ticks,'segments':segments,'atomic_segments':atomic_segments,
+            'annotation':annotation,
             'source':str(path),'source_sha256':annotation['trajectory_sha256'],
             'source_group':report.get('postprocessing',{}).get('source_group',annotation['trajectory_sha256'])}
 
 
 def episode_views(episode,level):
+    ann=episode['annotation']
     if level=='coarse':
-        yield 0,len(episode['action']),episode['annotation']['coarse_instruction']
-    elif level=='fine':
+        yield 0,len(episode['action']),ann['coarse_instruction']
+    elif level=='sequenced_coarse':
+        yield 0,len(episode['action']),ann.get('sequenced_coarse_instruction',ann['coarse_instruction'])
+    elif level in ('fine','subgoal'):
         for s in episode['segments']:yield s['export_start'],s['export_end'],s['instruction']
+    elif level=='atomic':
+        for s in episode.get('atomic_segments',episode['segments']):yield s['export_start'],s['export_end'],s['instruction']
+    elif level=='hierarchical':
+        for s in episode.get('atomic_segments',episode['segments']):
+            yield s['export_start'],s['export_end'],s.get('hierarchical_instruction',s['instruction'])
     else:raise ValueError('Unknown instruction level')
 
 
@@ -83,8 +98,9 @@ def plan(paths,level):
             'source_group':episode.get('source_group',episode['source_sha256']),
             'case_id':episode['annotation']['case_id'],'targets':episode['annotation']['targets'],
             'coarse_instruction':episode['annotation']['coarse_instruction'],
+            'sequenced_coarse_instruction':episode['annotation'].get('sequenced_coarse_instruction',episode['annotation']['coarse_instruction']),
             'frames':len(episode['action']),'exported_episodes':sum(1 for _ in episode_views(episode,level)),
-            'segments':episode['segments']})
+            'segments':episode['segments'],'atomic_segments':episode.get('atomic_segments',episode['segments'])})
     return {'schema':'kitchen_lerobot_export_v1','fps':FPS,'instruction_level':level,
         'features':features(),'vision_ready':False,'source_episodes':episodes,
         'action_semantics':'absolute joint radians and normalized gripper targets; left7/opening/right7/opening',
@@ -131,7 +147,7 @@ def main(argv=None):
     sources.add_argument('--trajectories',nargs='+',type=Path)
     sources.add_argument('--manifest',type=Path)
     parser.add_argument('--output',required=True,type=Path)
-    parser.add_argument('--instruction-level',choices=('coarse','fine'),default='coarse')
+    parser.add_argument('--instruction-level',choices=('coarse','sequenced_coarse','subgoal','fine','atomic','hierarchical'),default='coarse')
     parser.add_argument('--repo-id',default='local/kitchen_fr3_umi')
     args=parser.parse_args(argv)
     paths=args.trajectories or [Path(r['trajectory']) for r in read(args.manifest)]

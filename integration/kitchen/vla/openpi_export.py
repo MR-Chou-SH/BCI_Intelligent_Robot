@@ -115,8 +115,23 @@ def stage_episode(index, trajectory, output, rig, gop, crf):
             'task_type': report['case']['task'],
             'postprocessing_status': report.get('postprocessing', {}).get('status', 'NOT_REQUESTED'),
             'coarse_instruction': annotation['coarse_instruction'],
+            'sequenced_coarse_instruction': annotation.get('sequenced_coarse_instruction', annotation['coarse_instruction']),
+            'coarse_instruction_variants': annotation.get('coarse_instruction_variants', [annotation['coarse_instruction']]),
             'segments': [{'skill': s['skill'], 'instruction': s['instruction'],
+                          'instruction_variants': s.get('instruction_variants', [s['instruction']]),
+                          'remaining_instruction': s.get('remaining_instruction', s['instruction']),
+                          'remaining_instruction_variants': s.get(
+                              'remaining_instruction_variants', [s.get('remaining_instruction', s['instruction'])]),
                           'start': s['export_start'], 'end': s['export_end']} for s in episode['segments']],
+            'atomic_segments': [{'skill': s['skill'], 'parent_skill': s.get('parent_skill', s['skill']),
+                                 'instruction': s['instruction'],
+                                 'instruction_variants': s.get('instruction_variants', [s['instruction']]),
+                                 'hierarchical_instruction': s.get('hierarchical_instruction', s['instruction']),
+                                 'remaining_instruction': s.get('remaining_instruction', s['instruction']),
+                                 'remaining_instruction_variants': s.get(
+                                     'remaining_instruction_variants', [s.get('remaining_instruction', s['instruction'])]),
+                                 'start': s['export_start'], 'end': s['export_end']}
+                                for s in episode.get('atomic_segments', episode['segments'])],
             'policy_data': {'file': 'policy.npz', 'sha256': digest(partial / 'policy.npz')},
             'videos': files, 'image_stats': {k: image_stats(v) for k, v in samples.items()},
             'verification': {k: verification[k] for k in ('status', 'task_success',

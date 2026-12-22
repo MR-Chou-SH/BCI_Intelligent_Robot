@@ -11,6 +11,7 @@ import numpy as np
 
 from robot_arm.kitchen.control import solve_ik, tcp_pose
 from robot_arm.kitchen.collision import CollisionGeometry
+from robot_arm.kitchen.model import HOME
 from robot_arm.kitchen.payload_geometry import CarriedGeometry
 from robot_arm.kitchen.registry import geometry_bounds, object_bounds
 
@@ -27,7 +28,7 @@ def handle_frames(scene, name):
             for side in ("left", "right")]
 
 
-def grasp_candidates(scene, name):
+def grasp_candidates(scene, name, *, pitches=(0., -15., -30., 15.), yaws=(0., -25., 25., -45., 45.)):
     """Pinch the bar's thin axis, approach along its outboard tangent.
 
     Bounded pitch alternatives and both jaw rolls cover IK alternatives;
@@ -36,9 +37,9 @@ def grasp_candidates(scene, name):
     for frame in handle_frames(scene, name):
         bar = np.asarray(frame["rotation_world"])
         sign = 1. if frame["geom_name"].endswith("left") else -1.
-        for pitch in (0., -15., -30., 15.):
+        for pitch in pitches:
             t = math.radians(pitch)
-            for yaw in (0., -25., 25., -45., 45.):
+            for yaw in yaws:
                 a = math.radians(yaw)
                 tangent = sign * (bar[:, 0] * math.cos(a) + bar[:, 1] * math.sin(a))
                 z = tangent * math.cos(t) + bar[:, 2] * math.sin(t)
@@ -61,6 +62,39 @@ class MealGrasp:
     approach_joints: list = field(default_factory=list)
 
 
+def _oven_destination_reachable(scene, view, data, arm, side, name, point, rotation):
+    """Screen microwave mouth + cavity insertion reachability before picking a wrist pose."""
+    oven_id = scene.model.body("microwave").id
+    oven_rot = scene.data.xmat[oven_id].reshape(3, 3)
+    body_id = scene.objects[name]
+    body_rot = scene.data.xmat[body_id].reshape(3, 3)
+    root = scene.data.xpos[body_id]
+    delta_r = oven_rot @ body_rot.T
+    rot_oven = delta_r @ rotation
+    offset_oven = delta_r @ (root - point)
+    desired_root = scene.data.xpos[oven_id] + oven_rot @ np.array([-.10, 0., .032])
+    pre_root = desired_root - oven_rot[:, 0] * .32 - oven_rot[:, 1] * .06 + np.array([0., 0., .16])
+    insertion_pre = pre_root.copy()
+    insertion_pre[2] = desired_root[2] + .015
+    goals = (
+        pre_root - offset_oven,
+        insertion_pre - offset_oven,
+        desired_root - offset_oven + np.array([0., 0., .015]),
+        desired_root - offset_oven,
+    )
+    for idx, goal in enumerate(goals):
+        result = solve_ik(view, side, goal, rot_oven, max_iterations=400,
+                          position_tolerance=.001, rotation_tolerance=.01)
+        if not result.success and idx == 0:
+            data.qpos[list(arm.qpos)] = HOME
+            result = solve_ik(view, side, goal, rot_oven, max_iterations=400,
+                              position_tolerance=.001, rotation_tolerance=.01)
+        if not result.success:
+            return False
+        data.qpos[list(arm.qpos)] = result.q
+    return True
+
+
 def plan_grasp(scene, name, side="right", *, plan_approach=False, destination=None,
                approach_distance=.12, lift_height=.045):
     """Choose a reachable pre/grasp/lift triplet with actual robot clearance.
@@ -75,65 +109,85 @@ def plan_grasp(scene, name, side="right", *, plan_approach=False, destination=No
     data = mujoco.MjData(scene.model)
     view = replace(scene, data=data)
     rejected = {"ik": 0, "clearance": 0, "approach": 0}
-    for frame, point, rotation in grasp_candidates(scene, name):
-        pre = point - rotation[:, 2] * approach_distance
-        data.qpos[:] = scene.data.qpos
-        solutions = []
-        minimum = float("inf")
-        grasp_geometry = None
-        targets = [pre + (point-pre)*t for t in np.linspace(0., 1., 9)]
-        targets.append(point + [0., 0., lift_height])
-        for index, target in enumerate(targets):
-            result = solve_ik(view, side, target, rotation, max_iterations=400,
-                              position_tolerance=.001, rotation_tolerance=.01)
-            if not result.success:
-                rejected["ik"] += 1
-                break
-            data.qpos[list(arm.qpos)] = result.q
-            checker = geometry if index < len(targets)-1 else grasp_geometry
-            checked_pairs = pairs if index < len(targets)-1 else np.asarray([
-                p for p in checker.pairs((name, name.removesuffix("_container")))
-                if not all(int(g) in checker.geoms for g in p)], dtype=int)
-            # During the hypothetical lift the carrier follows the TCP. Its
-            # original bar must not be mistaken for a stationary obstacle.
-            distances = checker.distances(data.qpos, checked_pairs)
-            minimum = min(minimum, float(distances.min()))
-            if minimum < .001:
-                rejected["clearance"] += 1
-                break
-            solutions.append(result.q.copy())
-            if index == len(targets)-2:
-                grasp_geometry = CarriedGeometry(scene, data.qpos, side,
-                                                (name, name.removesuffix("_container")))
-        if len(solutions) == len(targets):
-            grasp = MealGrasp(frame["geom_name"], point, rotation, pre, solutions[0], minimum)
-            if destination == "tray":
-                # A reachable pickup can still leave an impossible wrist pose
-                # at the tray. Screen that end pose before touching the bar.
-                root = scene.data.xpos[scene.objects[name]]
-                support = scene.model.geom("tray_bottom").id
-                _, top = geometry_bounds(scene.model, scene.data, support)
-                lo, _ = object_bounds(scene, name)
-                desired = scene.data.geom_xpos[support].copy()
-                desired[0] += .11
-                desired[2] = top[2] + root[2]-lo[2] + .001
-                final = desired + point-root
-                reachable = True
-                for goal in (final+[0., 0., .10], final):
-                    result = solve_ik(view, side, goal, rotation, max_iterations=400,
+
+    # Tier 1 preserves the fast primary 80-candidate grid. Tier 2 only activates if
+    # Tier 1 exhausts all candidates (extreme workspace corners / tight neighbours).
+    tiers = [
+        ((0., -15., -30., 15.), (0., -25., 25., -45., 45.), approach_distance, False),
+        ((-50., -60., -70., -80., -45., 30., 45.), (0., -20., 20., -40., 40., -60., 60.), approach_distance, True),
+        ((-22.5, -7.5, 7.5, 22.5), (-35., -12.5, 12.5, 35.), approach_distance, True),
+    ]
+    if approach_distance > .085:
+        tiers.append(((0., -15., -30., -50., -65., -75., 15., 30.), (0., -25., 25., -45., 45., -60., 60.), .08, True))
+
+    for pitches, yaws, dist, try_home_seed in tiers:
+        for frame, point, rotation in grasp_candidates(scene, name, pitches=pitches, yaws=yaws):
+            pre = point - rotation[:, 2] * dist
+            data.qpos[:] = scene.data.qpos
+            solutions = []
+            minimum = float("inf")
+            grasp_geometry = None
+            targets = [pre + (point-pre)*t for t in np.linspace(0., 1., 9)]
+            targets.append(point + [0., 0., lift_height])
+            for index, target in enumerate(targets):
+                result = solve_ik(view, side, target, rotation, max_iterations=400,
+                                  position_tolerance=.001, rotation_tolerance=.01)
+                if not result.success and index == 0 and try_home_seed:
+                    data.qpos[list(arm.qpos)] = HOME
+                    result = solve_ik(view, side, target, rotation, max_iterations=400,
                                       position_tolerance=.001, rotation_tolerance=.01)
-                    if not result.success:
-                        reachable = False; break
-                    data.qpos[list(arm.qpos)] = result.q
-                if not reachable:
+                if not result.success:
                     rejected["ik"] += 1
-                    continue
-            if plan_approach:
-                try: grasp.approach_joints = approach_path(scene, grasp, side)
-                except ValueError:
-                    rejected["approach"] += 1
-                    continue
-            return grasp
+                    break
+                data.qpos[list(arm.qpos)] = result.q
+                checker = geometry if index < len(targets)-1 else grasp_geometry
+                checked_pairs = pairs if index < len(targets)-1 else np.asarray([
+                    p for p in checker.pairs((name, name.removesuffix("_container")))
+                    if not all(int(g) in checker.geoms for g in p)], dtype=int)
+                # During the hypothetical lift the carrier follows the TCP. Its
+                # original bar must not be mistaken for a stationary obstacle.
+                distances = checker.distances(data.qpos, checked_pairs)
+                minimum = min(minimum, float(distances.min()))
+                if minimum < .001:
+                    rejected["clearance"] += 1
+                    break
+                solutions.append(result.q.copy())
+                if index == len(targets)-2:
+                    grasp_geometry = CarriedGeometry(scene, data.qpos, side,
+                                                    (name, name.removesuffix("_container")))
+            if len(solutions) == len(targets):
+                grasp = MealGrasp(frame["geom_name"], point, rotation, pre, solutions[0], minimum)
+                if destination == "tray":
+                    # A reachable pickup can still leave an impossible wrist pose
+                    # at the tray. Screen that end pose before touching the bar.
+                    root = scene.data.xpos[scene.objects[name]]
+                    support = scene.model.geom("tray_bottom").id
+                    _, top = geometry_bounds(scene.model, scene.data, support)
+                    lo, _ = object_bounds(scene, name)
+                    desired = scene.data.geom_xpos[support].copy()
+                    desired[0] += .11
+                    desired[2] = top[2] + root[2]-lo[2] + .001
+                    final = desired + point-root
+                    reachable = True
+                    for goal in (final+[0., 0., .10], final):
+                        result = solve_ik(view, side, goal, rotation, max_iterations=400,
+                                          position_tolerance=.001, rotation_tolerance=.01)
+                        if not result.success:
+                            reachable = False; break
+                        data.qpos[list(arm.qpos)] = result.q
+                    if not reachable:
+                        rejected["ik"] += 1
+                        continue
+                elif destination == "oven":
+                    if not _oven_destination_reachable(scene, view, data, arm, side, name, point, rotation):
+                        rejected["ik"] += 1
+                        continue
+                if plan_approach:
+                    try: grasp.approach_joints = approach_path(scene, grasp, side)
+                    except ValueError:
+                        rejected["approach"] += 1
+                        continue
+                return grasp
     raise ValueError(f"NO_GEOMETRIC_MEAL_GRASP: {name}: {rejected}")
 
 

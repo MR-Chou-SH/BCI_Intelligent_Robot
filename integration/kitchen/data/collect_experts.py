@@ -118,9 +118,13 @@ def one_case(job, *, capture_context=False, replay=True, direct_fast=False):
         else:
             client=LocalPlannerClient(platform,directory/'rpc.jsonl.gz' if diagnostics else None)
         expert=KitchenExpert(platform,client,wall_seconds=wall_seconds,write_checkpoints=False,motion_profile=motion_profile)
+        expert._funnel_case_id = case["case_id"]
+        report['funnel_profile'] = expert.funnel_profile
         quality=ExpertQuality(platform)
         phase('setup')
         expert.prepare(case)
+        if profile == "research" and expert.funnel_profile == "p0":
+            expert.prepare_funnel_start(case)
         phase('preparation')
         if direct_fast:
             # Preparation above keeps the normal speed and limits, so initial

@@ -9,6 +9,7 @@ import mujoco
 import numpy as np
 
 from robot_arm.kitchen.collision import CollisionGeometry
+from robot_arm.kitchen.contact_v4 import BASKET_SUPPORT_GEOMS
 from robot_arm.kitchen.payload_geometry import CarriedGeometry
 from robot_arm.kitchen.contact import object_geom_ids
 from robot_arm.kitchen.control import solve_ik, tcp_pose
@@ -103,7 +104,8 @@ def curve_candidates(scene, side, end, rotation, *, mode, payload=(), target=Non
         and not (any(int(g) in carried for g in p) and any(int(g) in hand for g in p))
         and not all(int(g) in carried for g in p)],dtype=int).reshape(-1,2)
     intentional=object_geom_ids(scene,target) if target else set()
-    support_ids={m.geom(support).id} if support else set()
+    support_names=BASKET_SUPPORT_GEOMS if support=="basket_bottom" else ((support,) if support else ())
+    support_ids={mujoco.mj_name2id(m,mujoco.mjtObj.mjOBJ_GEOM,n) for n in support_names}-{-1}
     end_pairs=np.asarray([p for p in pairs if not (
         (any(int(g) in intentional for g in p) and any(int(g) in hand for g in p)) or
         (any(int(g) in carried for g in p) and any(int(g) in support_ids for g in p)))],dtype=int).reshape(-1,2)

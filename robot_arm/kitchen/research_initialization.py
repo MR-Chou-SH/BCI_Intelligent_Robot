@@ -21,26 +21,51 @@ from .layouts import layout_manifest
 from .registry import FRUITS, digest, geometry_bounds, object_bounds
 
 SCHEMA = "kitchen_research_initialization_v1"
-ALGORITHM_VERSION = "local_xy80mm_yaw5deg_meal_grasp_clearance_v3"
+ALGORITHM_VERSION = "local_xy80mm_tray25mm_fruit_yaw_p0_v4"
 LOCAL_XY_HALF_RANGE_M = .08
 LOCAL_YAW_HALF_RANGE_RAD = np.pi / 36
+TRAY_XY_HALF_RANGE_M = .025
+TRAY_Y_RANGE_OFFSET_M = (-.018, .001)
+TRAY_YAW_HALF_RANGE_RAD = np.pi / 90
+GROUP_XY_HALF_RANGE_M = {"wood_tray": TRAY_XY_HALF_RANGE_M}
+GROUP_YAW_HALF_RANGE_RAD = {
+    "wood_tray": TRAY_YAW_HALF_RANGE_RAD,
+    "apple": np.pi / 4,
+    "tomato": np.pi / 4,
+    "pear": np.pi / 6,
+    "banana": np.pi / 15,
+}
 MAX_ATTEMPTS_PER_GROUP = 64
 OBSTACLE_CLEARANCE_M = .005
 GROUP_CLEARANCE_M = .012
 MEAL_GRASP_CLEARANCE_M = .060
+# The 92mm UMI finger-holder needs >=85mm between wood_tray's right handle and burger's left bar.
+MEAL_TRAY_CLEARANCE_M = .085
 SUPPORT_GAP_M = .0002
 PENETRATION_TOLERANCE_M = 1e-6
-GROUPS = (("burger_container", "burger"), ("hotdog_container", "hotdog"),
+GROUPS = (("wood_tray",), ("burger_container", "burger"), ("hotdog_container", "hotdog"),
           ("banana",), ("apple",), ("pear",), ("tomato",))
 RANDOMIZED = tuple(name for group in GROUPS for name in group)
+
+
+def _meal_tray_pair(first, second):
+    meals = {"burger", "hotdog"}
+    a, b = first.removesuffix("_container"), second.removesuffix("_container")
+    return (a in meals and second == "wood_tray") or (b in meals and first == "wood_tray")
 
 
 def _meal_access_pair(first, second):
     meals = {"burger", "hotdog"}
     a, b = first.removesuffix("_container"), second.removesuffix("_container")
-    return ((a in meals and b in meals and a != b) or
-            (a in meals and second == "wood_tray") or
-            (b in meals and first == "wood_tray"))
+    return (a in meals and b in meals and a != b) or _meal_tray_pair(first, second)
+
+
+def _pair_clearance_threshold(first, second, default_threshold):
+    if _meal_tray_pair(first, second):
+        return MEAL_TRAY_CLEARANCE_M
+    if _meal_access_pair(first, second):
+        return MEAL_GRASP_CLEARANCE_M
+    return default_threshold
 
 
 class ResearchInitializationError(RuntimeError):
@@ -114,7 +139,9 @@ def _regions(scene, supports):
     return {"left": ([float(lo[0]+.02), float(lo[1]+.02)],
                      [float(left[0]-.04), float(min(-.12, left[1]-.12))]),
             "right": ([float(right[0]+.04), float(lo[1]+.02)],
-                      [float(hi[0]-.02), float(min(-.12, right[1]-.12))])}
+                      [float(hi[0]-.02), float(min(-.12, right[1]-.12))]),
+            "center": ([float(lo[0]+.02), float(lo[1]+.005)],
+                       [float(hi[0]-.02), float(min(-.18, left[1]-.18, right[1]-.18))])}
 
 
 def _distance(scene, data, a, b):
@@ -144,17 +171,17 @@ def _group_check(scene, data, group, region, supports, obstacles, previous):
         for h in obstacles:
             distance = _distance(scene, data, g, h)
             threshold = -PENETRATION_TOLERANCE_M if h in support_ids else OBSTACLE_CLEARANCE_M
-            if _meal_access_pair(root, m.body(int(m.geom_bodyid[h])).name):
-                threshold = MEAL_GRASP_CLEARANCE_M
+            other_body = m.body(int(m.geom_bodyid[h])).name
+            if h not in support_ids:
+                threshold = _pair_clearance_threshold(root, other_body, threshold)
             if distance < threshold:
                 return None, "OBSTACLE_OR_SUPPORT_COLLISION"
             if h not in support_ids and distance < min_obstacle:
                 min_obstacle, closest_obstacle = distance, [m.geom(g).name, m.geom(h).name]
         for h in previous:
             distance = _distance(scene, data, g, h)
-            threshold = (MEAL_GRASP_CLEARANCE_M
-                         if _meal_access_pair(root, m.body(int(m.geom_bodyid[h])).name)
-                         else GROUP_CLEARANCE_M)
+            other_body = m.body(int(m.geom_bodyid[h])).name
+            threshold = _pair_clearance_threshold(root, other_body, GROUP_CLEARANCE_M)
             if distance < threshold:
                 return None, "INTER_GROUP_CLEARANCE"
             if distance < min_group:
@@ -193,6 +220,63 @@ def _group_check(scene, data, group, region, supports, obstacles, previous):
 
 def _approach_check(scene, data, root, checker):
     """Two independent static endpoint IK checks, never a path/grasp certificate."""
+    if root == "wood_tray":
+        tray_rot = data.xmat[scene.objects["wood_tray"]].reshape(3, 3)
+        tray_yaw = float(np.arctan2(tray_rot[1, 0], tray_rot[0, 0]))
+        c_y, s_y = float(np.cos(tray_yaw)), float(np.sin(tray_yaw))
+        rotation = np.array([[c_y, -s_y, 0.], [s_y, c_y, 0.], [0., 0., 1.]]) @ np.diag([1., -1., -1.])
+        axis = rotation[:, 2]
+        pairs = checker.pairs()
+        rows = []
+        tray_pos = data.xpos[scene.objects["wood_tray"]].copy()
+        table_id = scene.model.geom("user_table").id
+        target_tray = data.geom_xpos[table_id].copy()
+        target_tray[1] = -.77
+        target_tray[2] += scene.model.geom_size[table_id, 2] + .008
+        delivery_shift = target_tray - tray_pos
+        for side in ("left", "right"):
+            arm = scene.arms[side]
+            handle = scene.model.geom(f"tray_handle_{side}").id
+            pos = data.geom_xpos[handle].copy()
+            d_chain = mujoco.MjData(scene.model)
+            mujoco.mj_copyData(d_chain, scene.model, data)
+            v_chain = replace(scene, data=d_chain)
+            scratch = mujoco.MjData(scene.model)
+            # Certify the continuous top-down handle approach & delivery IK branch
+            # (prevents hitting FR3 q4_min=-2.748 elbow stop when tray shifts north).
+            for target, check_col in (
+                (pos - axis * .35, False),
+                (pos - axis * .24, True),
+                (pos - axis * .02, False),
+                (pos, False),
+                (pos + np.array([0., 0., .12]), False),
+                (pos + delivery_shift + np.array([0., 0., .12]), False),
+                (pos + delivery_shift, False),
+            ):
+                result = solve_ik(v_chain, side, target, rotation, max_iterations=400,
+                                  position_tolerance=.0002, rotation_tolerance=.003, scratch_data=scratch)
+                row = {"side": side, "target_world_m": target.tolist(), "rotation_matrix": rotation.tolist(),
+                       "q7_rad": result.q.tolist(), "ik_success": bool(result.success),
+                       "position_error_m": result.position_error, "rotation_error_rad": result.rotation_error}
+                if result.success:
+                    d_chain.qpos[list(arm.qpos)] = result.q
+                    mujoco.mj_forward(scene.model, d_chain)
+                if result.success and check_col:
+                    q = data.qpos.copy()
+                    q[list(arm.qpos)] = result.q
+                    distances = checker.distances(q, pairs, cutoff=.3)
+                    minimum = int(np.argmin(distances))
+                    row.update(min_robot_clearance_m=float(distances[minimum]),
+                               closest_pair=[scene.model.geom(int(g)).name for g in pairs[minimum]],
+                               collision_free=bool(np.all(distances >= .002-1e-9)))
+                else:
+                    row["collision_free"] = bool(result.success)
+                rows.append(row)
+                if not row["collision_free"]:
+                    return None
+        return {"status": "FINITE_STATIC_APPROACH_IK_PASS", "side": "both", "rows": rows,
+                "joint_count": 14, "continuous_path_verified": False,
+                "pinch_or_physical_grasp_verified": False}
     side = "left" if root in FRUITS else "right"
     arm = scene.arms[side]
     view = replace(scene, data=data)
@@ -243,8 +327,9 @@ def audit_object_separation(scene, *, data=None):
             distance = min(_distance(scene, data, a, b)
                            for a in _geoms(scene, name) for b in _geoms(scene, other))
             required = (-PENETRATION_TOLERANCE_M if same_group else
-                        MEAL_GRASP_CLEARANCE_M if _meal_access_pair(name, other) else
-                        GROUP_CLEARANCE_M if name in group_by_name and other in group_by_name else OBSTACLE_CLEARANCE_M)
+                        _pair_clearance_threshold(
+                            name, other,
+                            GROUP_CLEARANCE_M if name in group_by_name and other in group_by_name else OBSTACLE_CLEARANCE_M))
             row = {"objects": [name, other], "signed_distance_m": distance,
                    "minimum_distance_m": required, "food_carrier_support_pair": same_group,
                    "pass": distance >= required}
@@ -266,7 +351,7 @@ def audit_research_initial_state(scene, *, data=None):
                  and (m.geom_contype[g] or m.geom_conaffinity[g])]
     previous, rows, errors = [], {}, []
     for group in GROUPS:
-        side = "left" if group[0] in FRUITS else "right"
+        side = "center" if group[0] == "wood_tray" else ("left" if group[0] in FRUITS else "right")
         result, error = _group_check(scene, data, group, regions[side], supports, obstacles, previous)
         rows[group[0]] = result
         if error:
@@ -319,13 +404,15 @@ def initialize_research_scene(scene, seed):
     previous, attempts, approaches = [], {}, {}
     for group in GROUPS:
         root = group[0]
-        side = "left" if root in FRUITS else "right"
+        side = "center" if root == "wood_tray" else ("left" if root in FRUITS else "right")
         region = regions[side]
+        xy_half = GROUP_XY_HALF_RANGE_M.get(root, LOCAL_XY_HALF_RANGE_M)
+        yaw_half = GROUP_YAW_HALF_RANGE_RAD.get(root, LOCAL_YAW_HALF_RANGE_RAD)
         rejected = {}
         root_adr = addresses[root][0]
         root_ref = reference[root_adr:root_adr+3]
         for attempt in range(1, MAX_ATTEMPTS_PER_GROUP+1):
-            yaw = float(rng.uniform(-LOCAL_YAW_HALF_RANGE_RAD, LOCAL_YAW_HALF_RANGE_RAD))
+            yaw = float(rng.uniform(-yaw_half, yaw_half))
             c, s = np.cos(yaw), np.sin(yaw)
             rotation = np.array([[c, -s, 0.], [s, c, 0.], [0., 0., 1.]])
             yaw_quat = np.array([np.cos(yaw/2), 0., 0., np.sin(yaw/2)])
@@ -337,9 +424,12 @@ def initialize_research_scene(scene, seed):
             boxes = [object_bounds(scene, n, data=scratch) for n in group]
             lo, hi = np.min([a for a, _ in boxes], axis=0), np.max([b for _, b in boxes], axis=0)
             low = np.maximum(np.asarray(region[0])+(root_ref[:2]-lo[:2]),
-                             root_ref[:2]-LOCAL_XY_HALF_RANGE_M)
+                             root_ref[:2]-xy_half)
             high = np.minimum(np.asarray(region[1])-(hi[:2]-root_ref[:2]),
-                              root_ref[:2]+LOCAL_XY_HALF_RANGE_M)
+                              root_ref[:2]+xy_half)
+            if root == "wood_tray":
+                low[1] = max(low[1], root_ref[1] + TRAY_Y_RANGE_OFFSET_M[0])
+                high[1] = min(high[1], root_ref[1] + TRAY_Y_RANGE_OFFSET_M[1])
             if np.any(high <= low):
                 raise ResearchInitializationError("REGION_CANNOT_FIT_FULL_FOOTPRINT", {"seed": seed, "group": root})
             xy = rng.uniform(low, high)
@@ -407,10 +497,12 @@ def initialize_research_scene(scene, seed):
                              "max_attempts_per_group": MAX_ATTEMPTS_PER_GROUP,
                              "attempts": attempts,
                              "xy_half_range_m": LOCAL_XY_HALF_RANGE_M,
-                             "reference": "base model qpos0 group root; preserve left fruit/right meal layout",
+                             "group_xy_half_range_m": {g[0]: GROUP_XY_HALF_RANGE_M.get(g[0], LOCAL_XY_HALF_RANGE_M) for g in GROUPS},
+                             "reference": "base model qpos0 group root; preserve left fruit/center tray/right meal layout",
                              "group_reference_xy_m": {group[0]: reference[addresses[group[0]][0]:addresses[group[0]][0]+2].tolist()
                                                        for group in GROUPS},
-                             "yaw_range_rad": [-LOCAL_YAW_HALF_RANGE_RAD, LOCAL_YAW_HALF_RANGE_RAD]},
+                             "yaw_range_rad": [-LOCAL_YAW_HALF_RANGE_RAD, LOCAL_YAW_HALF_RANGE_RAD],
+                             "group_yaw_half_range_rad": {g[0]: float(GROUP_YAW_HALF_RANGE_RAD.get(g[0], LOCAL_YAW_HALF_RANGE_RAD)) for g in GROUPS}},
                 "geometry": audit, "basic_operability": approaches,
                 "dynamic_settling": {"occurred": False, "steps": 0, "duration_s": 0.},
                 "evidence_scope": "reset geometry + finite seven-joint static approach endpoints only",

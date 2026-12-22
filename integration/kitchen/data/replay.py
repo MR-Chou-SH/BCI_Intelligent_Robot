@@ -199,10 +199,23 @@ def restore(scene, snap):
 
 
 def playback_states(path):
+    import numpy as np
     data=read_compact(path);scene=scene_for(data["metadata"])
-    states=[{"sim_tick":int(tick),"sim_time_s":int(tick)/500,
-             "qpos":data["states/qpos"][index],"qvel":data["states/qvel"][index]}
-            for index,tick in enumerate(data["states/tick"])]
+    object_ids=data["metadata"]["object_ids"]
+    flags=data["states/task_flags"]
+    ticks=data["states/tick"]
+    heated_any=np.any(flags[:,:,1]>0,axis=1)
+    first_heated_idx=int(np.argmax(heated_any)) if np.any(heated_any) else -1
+    first_heated_tick=int(ticks[first_heated_idx]) if first_heated_idx>=0 else -1
+    states=[]
+    for index,tick in enumerate(ticks):
+        t_int=int(tick)
+        cleaned=[object_ids[i] for i in range(len(object_ids)) if flags[index,i,0]]
+        heated=[object_ids[i] for i in range(len(object_ids)) if flags[index,i,1]]
+        heating="active" if (first_heated_tick>=0 and first_heated_tick-1000<=t_int<first_heated_tick and not heated) else None
+        states.append({"sim_tick":t_int,"sim_time_s":t_int/500,
+                       "qpos":data["states/qpos"][index],"qvel":data["states/qvel"][index],
+                       "device_state":{"cleaned":cleaned,"heated":heated,"heating":heating}})
     return scene,states
 
 
@@ -313,6 +326,8 @@ def video(path, output, *, camera="v3_front", width=960, height=540, fps=25, max
                         index += 1
                     restore(scene, states[index])
                     renderer.update_scene(scene.data, camera=view)
+                    from robot_arm.kitchen.device_visuals import add_device_visuals
+                    add_device_visuals(renderer.scene, scene.model, scene.data, states[index].get("device_state"))
                     process.stdin.write(letterbox(renderer.render(), band).tobytes())
                 process.stdin.close()
                 if process.wait(timeout=30):
@@ -378,6 +393,8 @@ def image(path, output, *, tick=None, camera="v3_front", width=1280, height=800,
     renderer = mujoco.Renderer(scene.model, height=height, width=width)
     try:
         renderer.update_scene(scene.data, camera=view)
+        from robot_arm.kitchen.device_visuals import add_device_visuals
+        add_device_visuals(renderer.scene, scene.model, scene.data, states[index].get("device_state"))
         pixels = letterbox(renderer.render(), REVIEW_VIEWS.get(camera, {}).get("letterbox"))
     finally:
         renderer.close()

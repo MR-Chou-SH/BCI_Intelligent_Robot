@@ -130,7 +130,8 @@ class ExpertMotion:
     def settle_until_supported(self, name, support, *, max_seconds=.4):
         """A fast arrival may still bounce; hold until measured support."""
         devices = self.platform.controller.devices
-        self.settle_until(lambda: devices.supports(name, [support]), max_seconds=max_seconds)
+        supports = support if isinstance(support, (list, tuple)) else [support]
+        self.settle_until(lambda: devices.supports(name, supports), max_seconds=max_seconds)
 
 
     def execute(self, targets, contract=None):
@@ -617,9 +618,10 @@ class ExpertMotion:
 
 
     def free_contract(self, side, name, phase):
+        from robot_arm.kitchen.contact_v4 import BASKET_SUPPORT_GEOMS
         payload = [name]
         supports = {name: ["v3_counter_left", "v3_counter_right", "v3_counter_front", "v3_counter_back",
-                           "basket_bottom", "tray_bottom", "microwave_bottom", "user_table"]}
+                           *BASKET_SUPPORT_GEOMS, "tray_bottom", "microwave_bottom", "user_table"]}
         if name.endswith("_container"):
             food = name.removesuffix("_container")
             payload.append(food)
@@ -734,8 +736,17 @@ class ExpertMotion:
         # Keep the complete parked arm 60mm left of that centreline.
         def arm_edge(data):
             return max(geometry_bounds(view.model,data,g,origin,frame)[1][0] for g in left)
-        for distance in (.12,.18,.24,.30,.36,.42,.48):
-            position=here-frame[:,0]*distance
+        candidates = [(distance, 0., 0., False) for distance in (.12, .18, .24, .30, .36, .42, .48)]
+        if getattr(self, "funnel_profile", "none") == "p0" and hasattr(self, "_funnel_rng"):
+            rng = self._funnel_rng("left_corridor")
+            if rng.random() < .75:
+                perturbed = [
+                    (float(rng.uniform(.28, .44)), float(rng.uniform(-.045, .045)), float(rng.uniform(-.025, .045)), True)
+                    for _ in range(4)
+                ]
+                candidates = perturbed + candidates
+        for distance, dy_off, dz_off, is_funnel in candidates:
+            position = here - frame[:, 0] * distance + frame[:, 1] * dy_off + np.array([0., 0., dz_off])
             result=solve_ik(view,"left",position,rotation,max_iterations=400,
                             position_tolerance=.001,rotation_tolerance=.01)
             if not result.success:continue
@@ -746,12 +757,11 @@ class ExpertMotion:
             goal=MealGrasp("left_corridor",position,rotation,position,np.empty(7),0.)
             try:path=approach_path(self.view(),goal,"left")
             except ValueError:continue
-            if getattr(self,'time_compression',1.)>1:
-                # The route may end on another elbow branch than the IK checked
-                # above; certify the configuration that will actually be reached.
-                end=self.view();end.data.qpos[list(arm.qpos)]=path[-1]
-                mujoco.mj_forward(end.model,end.data)
-                if arm_edge(end.data)>-.07:continue
+            # Always certify the actual final elbow branch returned by approach_path
+            # (it may differ from the single-point solve_ik branch checked above).
+            end=self.view();end.data.qpos[list(arm.qpos)]=path[-1]
+            mujoco.mj_forward(end.model,end.data)
+            if arm_edge(end.data)>-.07:continue
             self.stream_joints("left",path)
             if arm_edge(self.scene.data)>-.055:
                 live=self.scene.data
@@ -760,7 +770,8 @@ class ExpertMotion:
                     "joint_tracking_error_rad":round(float(np.max(np.abs(live.qpos[list(arm.qpos)]-self.platform.controller.reference[:7]))),4),
                     "path_end_error_rad":round(float(np.max(np.abs(self.platform.controller.reference[:7]-np.asarray(path[-1])[:7]))),4),
                     "joint_speed_rad_s":round(float(np.max(np.abs(live.qvel[list(arm.dofs)]))),4)}))
-            self.mark("left_corridor_cleared",distance_m=distance,route="local",arm_edge_m=float(arm_edge(self.scene.data)))
+            self.mark("left_corridor_cleared",distance_m=distance,route="funnel" if is_funnel else "local",
+                      offset_yz_m=[dy_off,dz_off],arm_edge_m=float(arm_edge(self.scene.data)))
             return
         self.mark("route_home_fallback",side="left",reason="NO_LOCAL_TRAY_CLEARANCE_ROUTE")
         self.return_home("left")

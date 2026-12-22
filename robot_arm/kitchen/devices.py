@@ -3,6 +3,7 @@ import math
 import numpy as np
 import mujoco
 from .contact import object_geom_ids
+from .contact_v4 import BASKET_SUPPORT_GEOMS
 
 SUPPORT_FORCE_THRESHOLD_N = .25
 SUPPORT_NORMAL_MIN_UPWARD_Z = .5
@@ -148,9 +149,9 @@ class DeviceState:
         return bool(np.all(lo>=np.asarray(lower)-.001) and np.all(hi<=np.asarray(upper)+.001))
     def in_basket(self,name):
         if self.version3:
-            return self._inside_local(name,"basket",[-.12,-.11,.008],[.12,.11,.16]) and self.supports(name,["basket_bottom"])
+            return self._inside_local(name,"basket",[-.12,-.11,.008],[.12,.11,.16]) and self.supports(name,BASKET_SUPPORT_GEOMS)
         p=self.scene.data.xpos[self.scene.objects[name]]
-        return abs(p[0]+.60)<.12 and abs(p[1]-.08)<.11 and .69<p[2]<.83 and self.supports(name,["basket_bottom"])
+        return abs(p[0]+.60)<.12 and abs(p[1]-.08)<.11 and .69<p[2]<.83 and self.supports(name,BASKET_SUPPORT_GEOMS)
     def in_microwave(self,name):
         if self.version3:
             return (self._inside_local(name,"microwave",[-.20,-.156,.024],[.176,.156,.316]) and

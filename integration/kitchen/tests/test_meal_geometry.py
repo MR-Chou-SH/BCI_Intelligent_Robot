@@ -40,12 +40,12 @@ class MealGeometryTests(unittest.TestCase):
                 separation = audit_object_separation(p.scene)
                 self.assertTrue(separation["pass"])
                 rows = {frozenset(r["objects"]):r for r in separation["pairs"]}
-                for pair in (("burger_container","hotdog_container"),
-                             ("burger_container","wood_tray"),
-                             ("hotdog_container","wood_tray")):
+                for pair, expected in ((("burger_container","hotdog_container"), .060),
+                                       (("burger_container","wood_tray"), .085),
+                                       (("hotdog_container","wood_tray"), .085)):
                     row = rows[frozenset(pair)]
-                    self.assertEqual(row["minimum_distance_m"], .060)
-                    self.assertGreaterEqual(row["signed_distance_m"], .060)
+                    self.assertEqual(row["minimum_distance_m"], expected)
+                    self.assertGreaterEqual(row["signed_distance_m"], expected)
                 adr = m.jnt_qposadr[m.joint("microwave_hinge").id]
                 for angle in (0., math.radians(100)):
                     d.qpos[adr] = angle; mujoco.mj_forward(m, d)
