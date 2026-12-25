@@ -148,7 +148,7 @@ class PolicyEnvironment:
             self.platform = restored_platform(data, None, report['initialization_profile'], report['seed'])
             default_coarse_prompt = ep['annotation']['coarse_instruction']
             recorded_seed = report['seed']
-        self.camera = None
+        self.camera, self.review = None, None
         try:
             self.preparation = None
             if initial_seed is not None and settle_only:
@@ -442,10 +442,11 @@ class PolicyEnvironment:
         return True
 
     def close(self):
-        if self.review:
+        if getattr(self, 'review', None):
             self.review.close()
         for camera in (*getattr(self, 'review_wrists', {}).values(), *getattr(self, 'live_wrists', {}).values()):
             camera.close()
-        if self.camera:
+        if getattr(self, 'camera', None):
             self.camera.close()
-        self.platform.close()
+        if getattr(self, 'platform', None):
+            self.platform.close()

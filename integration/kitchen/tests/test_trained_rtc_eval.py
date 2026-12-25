@@ -1,11 +1,21 @@
 """Tests for standalone case_id PolicyEnvironment and Trained-RTC evaluator wiring."""
 import unittest
 
-from integration.kitchen.vla.environment import PolicyEnvironment
+from unittest import mock
+
+from integration.kitchen.vla.environment import ExpertPreparationFailed, PolicyEnvironment
 from integration.kitchen.vla.eval_trained_rtc import CASE_SOURCES, SUITES, resolve_source
 
 
 class TestTrainedRTCEvalSupport(unittest.TestCase):
+    def test_expert_preparation_failure_not_masked_by_close(self):
+        with mock.patch.object(
+            PolicyEnvironment,
+            "_expert_preparation",
+            side_effect=ExpertPreparationFailed("unpreparable seed"),
+        ):
+            with self.assertRaises(ExpertPreparationFailed):
+                PolicyEnvironment("kitchen_expert_v3:R3:burger", render=False, initial_seed=200003)
     def test_standalone_case_id_settle_environment(self):
         env = PolicyEnvironment("kitchen_expert_v3:D08:apple:burger", render=False, initial_seed=200000)
         try:
