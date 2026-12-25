@@ -35,8 +35,13 @@ class TaskExecution:
             self.meal(meal,"oven")
         # R3 is a closed-door opening task, including an empty oven. The
         # layout's current default is 100deg open, so prepare it explicitly.
-        if task in ("R3", "R4"):
+        # R2 ("retrieve the heated meal") closes, heats until the green lamp is
+        # steady ON, and opens the door so atomic R2 matches the exact Markov
+        # visual/arm state of R2 inside C04/C07/D08/D09 (never dark-lamp extraction).
+        if task in ("R2", "R3", "R4"):
             self.close_door()
+        if task == "R2":
+            self.heat_open(meal)
         if task=="B1" and (fruit or meal):
             # Loaded delivery: place the tray load with the same placements as
             # the composites (unrecorded, like the oven preparation), then

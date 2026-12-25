@@ -18,7 +18,10 @@ from robot_arm.kitchen.contact import object_geom_ids
 from robot_arm.kitchen.limits import joint_control_limits
 from integration.kitchen.planning.reference_trajectories import ASSETS, inspect
 
-from integration.kitchen.planning.common import DOWN, rz, ExpertFailure, reference_calls_between,banana_tray_rotations
+from integration.kitchen.planning.common import (
+    DOWN, rz, ExpertFailure, reference_calls_between, banana_tray_rotations,
+    path_kinematic_cost, solve_posture_ik,
+)
 from .motion import ExpertMotion
 from integration.kitchen.tasks.execution import TaskExecution
 
@@ -141,6 +144,19 @@ class KitchenExpert(TaskExecution,ExpertMotion):
             self.mark("meal_geometric_grasp", target=name, handle=grasp.handle,
                       position_world_m=point.tolist(), clearance_m=grasp.clearance_m,
                       approach_waypoints=len(approach))
+            if not in_oven and getattr(self, "funnel_profile", "none") == "p0":
+                funneled_meal = self._funnel_pre_approach(
+                    side, grasp.pre, grasp.rotation,
+                    local_ranges=((-.032, .032), (-.032, .032), (-.050, -.015)),
+                    yaw_deg=7., tilt_deg=4., tag="meal_pick_pre_" + name,
+                    target_q=approach[-1], prob=.65,
+                )
+                if funneled_meal:
+                    from .meal_geometry import approach_path
+                    try:
+                        approach = approach_path(self.view(), grasp, side)
+                    except ValueError:
+                        approach = [np.asarray(approach[-1], dtype=float)]
         else:
             point = center + [0, 0, -.005]
             rotation = DOWN
@@ -162,23 +178,66 @@ class KitchenExpert(TaskExecution,ExpertMotion):
                     b_yaw -= math.pi
                 elif b_yaw < -math.pi / 2:
                     b_yaw += math.pi
-                if abs(b_yaw) <= math.radians(40.):
-                    # DOWN has local +Z pointing along world -Z, so world-Z rotation must left-multiply.
-                    rotation = rz(b_yaw) @ DOWN
+                # DOWN has local +Z pointing along world -Z, so world-Z rotation must left-multiply.
+                rotation = rz(b_yaw) @ DOWN
         curved=False
         acquire=self.free_contract(side,name,"acquire")
         if side=="left" and not name.endswith("_container"):
+            if getattr(self, "funnel_profile", "none") == "p0":
+                in_basket = bool(self.obj(name).get("in_basket"))
+                xy_span = .020 if in_basket else .030
+                hover_z = .110 if in_basket else .085
+                hover_anchor = np.asarray(point, dtype=float) + np.array([0., 0., hover_z])
+                hover_rot = rotation.copy()
+                if name == "banana":
+                    arm_l = view.arms[side]
+                    q7_now = float(view.data.qpos[list(arm_l.qpos)][6])
+                    best_rot = None
+                    for flip in (0., math.pi):
+                        cand_r = rotation @ rz(flip)
+                        r_h = solve_posture_ik(view, side, hover_anchor, cand_r, max_iterations=300,
+                                               position_tolerance=.002, rotation_tolerance=.015)
+                        if r_h.success:
+                            d7 = abs(float(r_h.q[6]) - q7_now)
+                            if best_rot is None or d7 < best_rot[0]:
+                                best_rot = (d7, cand_r)
+                    if best_rot is not None:
+                        hover_rot = best_rot[1]
+                self._funnel_pre_approach(
+                    side, hover_anchor, hover_rot,
+                    local_ranges=((-xy_span, xy_span), (-xy_span, xy_span), (-.055, -.005)),
+                    yaw_deg=6. if name == "banana" else 8.,
+                    tilt_deg=3. if name == "banana" else 4.,
+                    tag="fruit_pick_pre_" + name, prob=.65,
+                )
             try:
                 base=rotation.copy()
-                # Curved banana slips under >20 deg oblique jaw skew; fall back to vertical top-down at 0 deg instead.
-                angles = (0., 10., -10., 18., -18.) if name == "banana" else (0., 20., -20., 40., -40.)
-                for angle in angles:
-                    candidate=base@rz(math.radians(angle))
-                    grasp_point=self.balanced_grasp_point(side,name,point,candidate) if name=="banana" else point
-                    curved=self.fruit_curve(grasp_point,candidate,mode="approach",target=name,acquire=acquire)
-                    if curved:
-                        point,rotation=grasp_point,candidate
-                        break
+                if name == "banana":
+                    # Parallel jaws have 180-deg symmetry: compare both jaw flips so wrist q7
+                    # never winds near its limit, only falling back to small skew if 0 deg is blocked.
+                    for angle in (0., 10., -10., 18., -18.):
+                        sym_cands = []
+                        for flip in (0., math.pi):
+                            candidate = base @ rz(math.radians(angle) + flip)
+                            try:
+                                gp = self.balanced_grasp_point(side, name, point, candidate)
+                                sym_cands.append((gp, candidate))
+                            except ExpertFailure as err:
+                                if "GRASP_CENTRING_IK_FAILED" not in str(err):
+                                    raise
+                        if sym_cands:
+                            chosen = self.select_fruit_curve(sym_cands, mode="approach", target=name, acquire=acquire)
+                            if chosen is not None:
+                                point, rotation = chosen
+                                curved = True
+                                break
+                else:
+                    for angle in (0., 20., -20., 40., -40.):
+                        candidate=base@rz(math.radians(angle))
+                        curved=self.fruit_curve(point,candidate,mode="approach",target=name,acquire=acquire)
+                        if curved:
+                            rotation=candidate
+                            break
             except ExpertFailure as error:
                 if "GRASP_CENTRING_IK_FAILED" not in str(error):raise
         merged=False
@@ -275,11 +334,6 @@ class KitchenExpert(TaskExecution,ExpertMotion):
     def place(self, label, *, slot=0., defer_oven_exit=False):
         side, name = self.held
         self.mark("place_approach", target=name, support=label)
-        if label=='tray' and name=='banana':
-            # Meals occupy the other half of the tray. Turn the banana's long
-            # local X axis along tray Y before planning placement, also when
-            # no meal follows, so the banana instruction has one behaviour.
-            self.align_banana_for_tray()
         view = self.view()
         arm = self.scene.arms[side]
         tcp, rotation = tcp_pose(view.data, arm)
@@ -290,6 +344,7 @@ class KitchenExpert(TaskExecution,ExpertMotion):
         lo, hi = object_bounds(view, name)
         support_lo, support_hi = geometry_bounds(self.scene.model, view.data, geom)
         center = view.data.geom_xpos[geom].copy()
+        tray_frame = None
         if label=='tray':
             tray_frame=view.data.xmat[self.scene.objects['wood_tray']].reshape(3,3)
             center+=tray_frame[:,0]*slot
@@ -318,8 +373,9 @@ class KitchenExpert(TaskExecution,ExpertMotion):
             oven = self.scene.model.body("microwave").id
             desired_body = view.data.xmat[oven].reshape(3, 3).copy()
             # Keep the carrier inside the front of the cavity so the wrist
-            # remains outside the roof lip with the steeper handle grasp.
-            local = np.array([-.10, 0., .032])
+            # remains outside the roof lip with the steeper handle grasp,
+            # while leaving ~8mm front-lip margin inside in_microwave's -0.20m bound.
+            local = np.array([-.093, 0., .032])
             desired_root = view.data.xpos[oven] + desired_body @ local
             self.orient_payload(desired_body)
             view = self.view(); tcp, rotation = tcp_pose(view.data, arm)
@@ -381,13 +437,61 @@ class KitchenExpert(TaskExecution,ExpertMotion):
                     raise ExpertFailure('OVEN_ENTRY_ROUTE_IK_FAILED')
             self.mark('oven_entry_route_complete',target=name)
         else:
-            target = center - offset
-            target[2] = support_hi[2] + (root[2] - lo[2]) + .001 - offset[2]
-            curved_place=side=="left" and self.fruit_curve(target,rotation,mode="carry",target=name,
-                                                         payload=(name,),support=support)
-            if side=='right' and name.endswith('_container'):
-                curved_place=self.meal_place_curve(target,rotation,name,support)
-            if curved_place and side=='left':target=self.last_fruit_curve_endpoint.copy()
+            curved_place = False
+            if label == "tray" and name == "banana" and side == "left":
+                # Align banana along +/-tray_Y simultaneously during the carry arc so shoulder
+                # swing naturally supplies most of the yaw (~17 deg wrist delta vs ~180 deg).
+                self.grip("left", .05, self.contract, minimum_force=8.)
+                view = self.view()
+                tcp, rotation = tcp_pose(view.data, arm)
+                b_id = self.scene.objects[name]
+                root = view.data.xpos[b_id].copy()
+                body_rot = view.data.xmat[b_id].reshape(3, 3).copy()
+                b_jnt = int(view.model.body_jntadr[b_id])
+                b_adr = int(view.model.jnt_qposadr[b_jnt])
+                carry_cands = []
+                for desired_body in banana_tray_rotations(body_rot, tray_frame):
+                    scratch = self.view()
+                    scratch.data.qpos[b_adr:b_adr + 3] = [0., 0., 1.]
+                    mujoco.mju_mat2Quat(scratch.data.qpos[b_adr + 3:b_adr + 7], desired_body.ravel())
+                    mujoco.mj_kinematics(scratch.model, scratch.data)
+                    lo_d, _ = object_bounds(scratch, name)
+                    desired_root = np.array([center[0], center[1], support_hi[2] + (1. - lo_d[2]) + .001])
+                    rot_cand = desired_body @ (body_rot.T @ rotation)
+                    off_cand = desired_body @ (body_rot.T @ (root - tcp))
+                    carry_cands.append((desired_root - off_cand, rot_cand))
+                chosen = self.select_fruit_curve(carry_cands, mode="carry", target=name,
+                                                 payload=(name,), support=support)
+                if chosen is not None:
+                    target, rotation = chosen
+                    curved_place = True
+                    axis = tray_frame.T @ self.view().data.xmat[b_id].reshape(3, 3)[:, 0]
+                    self.mark("banana_tray_alignment", long_axis_tray=axis.tolist(), mode="simultaneous_carry")
+                    if abs(axis[1]) < .95:
+                        self.align_banana_for_tray()
+                        view = self.view()
+                        tcp, rotation = tcp_pose(view.data, arm)
+                        root = view.data.xpos[b_id].copy()
+                        lo, _ = object_bounds(view, name)
+                        offset = root - tcp
+                        target = center - offset
+                        target[2] = support_hi[2] + (root[2] - lo[2]) + .001 - offset[2]
+                        curved_place = False
+                else:
+                    self.align_banana_for_tray()
+                    view = self.view()
+                    tcp, rotation = tcp_pose(view.data, arm)
+                    root = view.data.xpos[b_id].copy()
+                    lo, _ = object_bounds(view, name)
+                    offset = root - tcp
+            if not curved_place:
+                target = center - offset
+                target[2] = support_hi[2] + (root[2] - lo[2]) + .001 - offset[2]
+                curved_place=side=="left" and self.fruit_curve(target,rotation,mode="carry",target=name,
+                                                             payload=(name,),support=support)
+                if side=='right' and name.endswith('_container'):
+                    curved_place=self.meal_place_curve(target,rotation,name,support)
+                if curved_place and side=='left':target=self.last_fruit_curve_endpoint.copy()
             if not curved_place:
                 if side=="left":self.mark("fruit_legacy_place",target=name,reason="CHECKED_CURVE_CANDIDATES_EXHAUSTED")
                 top = target.copy()
@@ -428,11 +532,14 @@ class KitchenExpert(TaskExecution,ExpertMotion):
         # payload spin gate. The release-travel bound is 120mm; acquire stays 30.
         if name.endswith("_container"):
             # Raised bars sit inside long fingers. Withdraw along the tool
-            # axis before rising, rather than hooking the bar from below.
-            for distance in (.040, .030, .020, .060, .080):
-                goal = here-rotation[:,2]*distance
-                result = solve_ik(self.view(),side,goal,rotation,max_iterations=400,
-                                  position_tolerance=.001,rotation_tolerance=.01)
+            # axis before rising, rather than hooking the bar from below; if
+            # -rotation[:,2] points past the arm's far reach boundary at the
+            # tray edge, fall back to a vertical +Z withdrawal with open jaws.
+            withdraw_goals = [here - rotation[:, 2] * d for d in (.040, .030, .020, .060, .080)]
+            withdraw_goals.extend([here + np.array([0., 0., .060]), here + np.array([0., 0., .045])])
+            for goal in withdraw_goals:
+                result = solve_posture_ik(self.view(), side, goal, rotation, max_iterations=400,
+                                          position_tolerance=.001, rotation_tolerance=.01)
                 if result.success:
                     self.line(side,goal,rotation,release,spacing=.008,speed=.004)
                     break
@@ -650,14 +757,27 @@ class KitchenExpert(TaskExecution,ExpertMotion):
         view=self.view();frame=view.data.xmat[view.objects['wood_tray']].reshape(3,3).copy()
         body_rotation=view.data.xmat[view.objects['banana']].reshape(3,3)
         # Preserve a washed fruit's inverted face instead of demanding a
-        # needless wrist flip. Reuse the same bounded checked anchor planner.
+        # needless wrist flip. Prefer the +/-tray_Y branch with better tray-carry joint margin.
+        arm=view.arms['left'];lower,upper=joint_control_limits(view.model,arm)
+        q_cur=view.data.qpos[list(arm.qpos)].copy()
+        tcp,old_rot=tcp_pose(view.data,arm)
+        tray_center=view.data.geom_xpos[view.model.geom('tray_bottom').id].copy()-frame[:,0]*.11
+        ranked=[]
         for desired in banana_tray_rotations(body_rotation,frame):
-            if self._rotation_anchor('left','banana',desired) is not None:
-                self.orient_payload(desired)
-                axis=frame.T@self.view().data.xmat[view.objects['banana']].reshape(3,3)[:,0]
-                self.mark('banana_tray_alignment',long_axis_tray=axis.tolist())
-                if abs(axis[1])<.95:raise ExpertFailure('BANANA_TRAY_ALIGNMENT_NOT_REACHED')
-                return
+            if self._rotation_anchor('left','banana',desired) is None:
+                continue
+            rot_cand=desired@(body_rotation.T@old_rot)
+            r_tray=solve_posture_ik(view,'left',tray_center+[0.,0.,.10],rot_cand,
+                                    max_iterations=350,position_tolerance=.0015,rotation_tolerance=.01)
+            cost=path_kinematic_cost([q_cur,r_tray.q],lower,upper)[0] if r_tray.success else 1e6
+            ranked.append((cost,desired))
+        ranked.sort(key=lambda item:item[0])
+        for _,desired in ranked:
+            self.orient_payload(desired)
+            axis=frame.T@self.view().data.xmat[view.objects['banana']].reshape(3,3)[:,0]
+            self.mark('banana_tray_alignment',long_axis_tray=axis.tolist())
+            if abs(axis[1])<.95:raise ExpertFailure('BANANA_TRAY_ALIGNMENT_NOT_REACHED')
+            return
         raise ExpertFailure('BANANA_TRAY_TURN_NO_CLEAR_ANCHOR')
 
 
@@ -916,8 +1036,8 @@ class KitchenExpert(TaskExecution,ExpertMotion):
         view = self.view()
         goals = {}
         for side in ("left", "right"):
-            result = solve_ik(view, side, positions[side], rotations[side], max_iterations=500,
-                              position_tolerance=.0002, rotation_tolerance=.003)
+            result = solve_posture_ik(view, side, positions[side], rotations[side], max_iterations=500,
+                                      position_tolerance=.0002, rotation_tolerance=.003)
             if not result.success:
                 arm=self.scene.arms[side];lower,upper=joint_control_limits(self.scene.model,arm)
                 rng=np.random.default_rng(47 if side=="left" else 83)
@@ -984,8 +1104,8 @@ class KitchenExpert(TaskExecution,ExpertMotion):
             command=initial.copy()
             for offset,side in ((0,'left'),(8,'right')):
                 point=start[side]+(np.asarray(positions[side])-start[side])*i/count
-                result=solve_ik(view,side,point,rotations[side],max_iterations=500,
-                                position_tolerance=.0002,rotation_tolerance=.003)
+                result=solve_posture_ik(view,side,point,rotations[side],max_iterations=500,
+                                        position_tolerance=.0002,rotation_tolerance=.003)
                 if not result.success:good=False;break
                 view.data.qpos[list(view.arms[side].qpos)]=result.q;command[offset:offset+7]=result.q
             if not good:break
@@ -1085,10 +1205,35 @@ class KitchenExpert(TaskExecution,ExpertMotion):
         view=self.view(); m=view.model
         tray_rot = view.data.xmat[self.scene.objects["wood_tray"]].reshape(3, 3)
         tray_yaw = math.atan2(float(tray_rot[1, 0]), float(tray_rot[0, 0]))
-        flat = rz(tray_yaw) @ np.diag([1., -1., -1.])
-        self.dual_rotation={"left":flat,"right":flat}
         grips={s:view.data.geom_xpos[m.geom("tray_handle_"+s).id].copy() for s in ("left","right")}
         tray=view.data.xpos[self.scene.objects["wood_tray"]].copy()
+        table_id = m.geom("user_table").id
+        preview_tray = view.data.geom_xpos[table_id].copy()
+        preview_tray[1] = -.77
+        preview_tray[2] += m.geom_size[table_id, 2] + .008
+        preview_disp = preview_tray - tray
+        flat = rz(tray_yaw) @ np.diag([1., -1., -1.])
+        # A 4-deg forward wrist pitch about tray X shifts both tall UMI wrists ~1.7cm
+        # away from the y=0 shoulder singularity (lifting L_q4/R_q4 off -2.7478 by >65mrad)
+        # while keeping the jaw closing axis strictly aligned with tray X and full reach at y=-0.77.
+        c4, s4 = math.cos(math.radians(4.)), math.sin(math.radians(4.))
+        pitched = rz(tray_yaw) @ np.array([[1., 0., 0.], [0., c4, -s4], [0., s4, c4]]) @ np.diag([1., -1., -1.])
+        use_pitched = True
+        for s_chk in ("left", "right"):
+            chk = self.view()
+            chk.data.qpos[list(chk.arms[s_chk].qpos)] = self.home[s_chk]
+            mujoco.mj_forward(m, chk.data)
+            for pt_chk in (grips[s_chk], grips[s_chk] + preview_disp + [0., 0., .095], grips[s_chk] + preview_disp):
+                r_chk = solve_posture_ik(chk, s_chk, pt_chk, pitched, max_iterations=400,
+                                         position_tolerance=.0005, rotation_tolerance=.004)
+                if not r_chk.success:
+                    use_pitched = False; break
+                chk.data.qpos[list(chk.arms[s_chk].qpos)] = r_chk.q
+                mujoco.mj_forward(m, chk.data)
+            if not use_pitched:
+                break
+        chosen_dual_rot = pitched if use_pitched else flat
+        self.dual_rotation={"left":chosen_dual_rot,"right":chosen_dual_rot}
         # Rise clear of the tray, descend to 40mm above each handle under no
         # contract, then take the last 28mm under acquire (30mm local budget).
         # The pads' lower edge sits ~8mm below the TCP, so grasp 12mm above the
@@ -1101,22 +1246,22 @@ class KitchenExpert(TaskExecution,ExpertMotion):
         # descent/transport branch, then bridge collision-free from current q.
         geometry = self.platform.geometry
         for side in ("right", "left"):
-            top_pos = grips[side] - axis[side] * .35
+            top_pos = grips[side] - axis[side] * .25
             q_top = None
             scratch = self.view()
             arm = scratch.arms[side]
             scratch.data.qpos[list(arm.qpos)] = self.home[side]
             mujoco.mj_forward(scratch.model, scratch.data)
-            r_top = solve_ik(scratch, side, top_pos, self.dual_rotation[side], max_iterations=400,
-                             position_tolerance=.001, rotation_tolerance=.008)
+            r_top = solve_posture_ik(scratch, side, top_pos, self.dual_rotation[side], max_iterations=400,
+                                     position_tolerance=.001, rotation_tolerance=.008)
             if r_top.success:
                 q_top = r_top.q.copy()
                 # Verify top-down descent continuity on this exact branch before adopting q_top.
                 scratch.data.qpos[list(arm.qpos)] = q_top
                 mujoco.mj_forward(scratch.model, scratch.data)
-                for wp in (grips[side] - axis[side] * .24, grips[side] - axis[side] * .020, grips[side]):
-                    r_wp = solve_ik(scratch, side, wp, self.dual_rotation[side], max_iterations=400,
-                                    position_tolerance=.0005, rotation_tolerance=.005)
+                for wp in (grips[side] - axis[side] * .16, grips[side] - axis[side] * .020, grips[side]):
+                    r_wp = solve_posture_ik(scratch, side, wp, self.dual_rotation[side], max_iterations=400,
+                                            position_tolerance=.0005, rotation_tolerance=.005)
                     if not r_wp.success:
                         q_top = None; break
                     scratch.data.qpos[list(arm.qpos)] = r_wp.q
@@ -1136,7 +1281,7 @@ class KitchenExpert(TaskExecution,ExpertMotion):
                     self.stream_joints(side, [self.home[side], q_top], speed=.012)
                     continue
             self.free_pose(side, top_pos, self.dual_rotation[side], home_fallback=True)
-        pre_targets = {s: p - axis[s] * .24 for s, p in grips.items()}
+        pre_targets = {s: p - axis[s] * .16 for s, p in grips.items()}
         if getattr(self, "funnel_profile", "none") == "p0":
             rng = self._funnel_rng("dual_tray_pre")
             if rng.random() < .75:
@@ -1146,7 +1291,7 @@ class KitchenExpert(TaskExecution,ExpertMotion):
                     perturbed = {}
                     for s, p in grips.items():
                         off_xy = rng.uniform(-.018, .018, size=2)
-                        standoff = float(rng.uniform(.18, .25))
+                        standoff = float(rng.uniform(.13, .18))
                         perturbed[s] = p - axis[s] * standoff + np.array([off_xy[0], off_xy[1], 0.])
                     # Certify branch continuity from current -> perturbed -> pre-close handle descent.
                     scratch = self.view()
@@ -1212,14 +1357,14 @@ class KitchenExpert(TaskExecution,ExpertMotion):
             raise ExpertFailure("FOUR_PAD_50MS_GRASP_MISSING")
         carry={**base,"phase":"carry","target_support_transition":True}
         self.mark("dual_tray_lift")
-        self.dual_line({s:p+[0,0,.12] for s,p in grips.items()},contract=carry)
+        self.dual_line({s:p+[0,-.035,.095] for s,p in grips.items()},contract=carry)
         table=self.scene.model.geom("user_table").id
         target_tray=self.scene.data.geom_xpos[table].copy()
         target_tray[1]=-.77
         target_tray[2] += self.scene.model.geom_size[table,2]+.008
         self.mark("dual_tray_transport")
         displacement=target_tray-tray
-        elevated={s:p+displacement+[0,0,.12] for s,p in grips.items()}
+        elevated={s:p+displacement+[0,0,.095] for s,p in grips.items()}
         self.dual_line(elevated,contract=carry)
         landing={s:p+displacement for s,p in grips.items()}
         self.dual_line(landing,contract=carry)
@@ -1346,19 +1491,67 @@ class KitchenExpert(TaskExecution,ExpertMotion):
         approach_tick=self.platform.controller.tick
         # Push with a side pad while the long fingers point down. A horizontal
         # forward-pointing tool put the wrist into the worktop at this layout.
-        R_local = np.diag([1., -1., -1.])
+        # Both 180-deg symmetric downward-finger orientations push identically
+        # with an outer side pad; choose the one closest to the current wrist
+        # roll (avoiding a ~220-deg R_q7 unwind after R2 meal plating).
         frame_rot = view.data.xmat[door_body].reshape(3,3).copy()
         frame_pos = view.data.xpos[door_body].copy()
-        R_push = frame_rot @ R_local
         tcp, old_tool = tcp_pose(view.data,self.scene.arms["right"])
-        front = max(geometry_bounds(m,view.data,g,tcp,old_tool)[1][0]
-                    for g in self.scene.arms["right"].pad_geoms)
         free_edge_sign = 1. if local[1] >= 0. else -1.
-        push_local = np.array([local[0]-half[0]-front+.002,
-                               local[1]+free_edge_sign*half[1]*.35, local[2]+.040])
-        # The approach ends 20mm outside the measured panel, not at a fixed
-        # world pose. The same three simple routes also work after tray release.
-        pre = frame_pos+frame_rot@(push_local-np.array([.022,0.,0.]))
+        arm_r = self.scene.arms["right"]
+        q_cur_r = view.data.qpos[list(arm_r.qpos)].copy()
+        lo_r, hi_r = joint_control_limits(m, arm_r)
+        r_candidates = (
+            (np.diag([1., -1., -1.]),)
+            if approach_via is not None
+            else (np.diag([1., -1., -1.]), np.diag([-1., 1., -1.]))
+        )
+        best_push = None
+        for r_loc in r_candidates:
+            pad_ref = old_tool if r_loc[0, 0] > 0. else (old_tool @ np.diag([-1., -1., 1.]))
+            front_c = max(geometry_bounds(m,view.data,g,tcp,pad_ref)[1][0]
+                          for g in arm_r.pad_geoms)
+            push_loc_c = np.array([local[0]-half[0]-front_c+.002,
+                                   local[1]+free_edge_sign*half[1]*.35, local[2]+.040])
+            pre_c = frame_pos+frame_rot@(push_loc_c-np.array([.022,0.,0.]))
+            r_push_c = frame_rot @ r_loc
+            if len(r_candidates) == 1:
+                best_push = (0., r_loc, r_push_c, push_loc_c, pre_c)
+                break
+            dry = self.view()
+            r_pre = solve_ik(dry, "right", pre_c, r_push_c,
+                             max_iterations=350, position_tolerance=.001, rotation_tolerance=.01)
+            if not r_pre.success:
+                continue
+            dry.data.qpos[list(arm_r.qpos)] = r_pre.q
+            arc_qs = [q_cur_r, r_pre.q.copy()]
+            arc_ok = True
+            for ang in np.linspace(start, target_angle, 9)[1:]:
+                dry.data.qpos[adr] = ang
+                mujoco.mj_forward(m, dry.data)
+                rot_a = dry.data.xmat[door_body].reshape(3, 3)
+                pos_a = dry.data.xpos[door_body]
+                r_a = solve_ik(dry, "right", pos_a + rot_a @ push_loc_c, rot_a @ r_loc,
+                               max_iterations=250, position_tolerance=.001, rotation_tolerance=.01)
+                if not r_a.success:
+                    arc_ok = False; break
+                dry.data.qpos[list(arm_r.qpos)] = r_a.q
+                arc_qs.append(r_a.q.copy())
+            if not arc_ok:
+                continue
+            score = path_kinematic_cost(arc_qs, lo_r, hi_r)[0] + .6 * abs(float(r_pre.q[6] - q_cur_r[6]))
+            if best_push is None or score < best_push[0]:
+                best_push = (score, r_loc, r_push_c, push_loc_c, pre_c)
+        if best_push is None:
+            R_local = np.diag([1., -1., -1.])
+            R_push = frame_rot @ R_local
+            front = max(geometry_bounds(m,view.data,g,tcp,old_tool)[1][0]
+                        for g in arm_r.pad_geoms)
+            push_local = np.array([local[0]-half[0]-front+.002,
+                                   local[1]+free_edge_sign*half[1]*.35, local[2]+.040])
+            pre = frame_pos+frame_rot@(push_local-np.array([.022,0.,0.]))
+        else:
+            _, R_local, R_push, push_local, pre = best_push
         if approach_via is None:
             self._funnel_pre_approach(
                 "right", pre, R_push,

@@ -15,6 +15,8 @@ BASKET_SUPPORT_GEOMS = (
 # unchanged, while raising dampratio=1.6 and condim=6 rolling/torsional friction.
 BASKET_DAMPED_FRICTION = [1.4, .08, .06]
 BASKET_DAMPED_SOLREF = [.020, 1.6]
+TRAY_DAMPED_FRICTION = [1.3, .08, .06]
+TRAY_DAMPED_SOLREF = [.020, 1.5]
 BASKET_LINER_RGBA = [.30, .44, .49, 1.]
 BASKET_GROOVE_MARK_RGBA = [.23, .36, .41, 1.]
 
@@ -57,6 +59,15 @@ def _apply_basket_cradle(spec):
                         rgba=BASKET_GROOVE_MARK_RGBA, contype=0, conaffinity=0)
 
 
+def _apply_tray_anti_roll(spec):
+    """Apply condim=6 rolling/torsional damping (anti-slip mat) to tray_bottom without altering geometry."""
+    bottom = spec.geom("tray_bottom")
+    bottom.condim = 6
+    bottom.priority = 1
+    bottom.friction = TRAY_DAMPED_FRICTION
+    bottom.solref = TRAY_DAMPED_SOLREF
+
+
 def _hull(spec, body_name, geom_name, rings, mass, color):
     vertices = []
     for height, rx, ry in rings:
@@ -91,6 +102,8 @@ def apply_contact_v4(spec, layout):
         return
     if layout.get("basket_cradle") == "anti_roll_grooved_damped_v1":
         _apply_basket_cradle(spec)
+    if layout.get("tray_surface") == "anti_roll_damped_v1":
+        _apply_tray_anti_roll(spec)
     if layout.get('apple_primitive') == 'equal_shape_sphere_v1':
         apple=spec.geom('apple_collision')
         if max(abs(float(r)-.035) for r in apple.size)>1e-12:

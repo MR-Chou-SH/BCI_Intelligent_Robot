@@ -97,20 +97,46 @@ SUITES: dict[str, tuple[int, list[str]]] = {
         "kitchen_expert_v3:D08:apple:burger",
         "kitchen_expert_v3:D09:apple:burger",
     ]),
+    # Counterfactual instruction-following benchmark: all 12 cases share the exact
+    # settle-only initial scene for any fixed seed, isolating object selection across
+    # all 6 foods (apple/pear/banana/tomato/burger/hotdog) and intent discrimination
+    # (L1 vs L2, R5 vs C04, single-stage L1 vs multi-stage D01/D06).
+    "counterfactual_12": (180, [
+        "kitchen_expert_v3:L1:apple",
+        "kitchen_expert_v3:L2:apple",
+        "kitchen_expert_v3:L1:pear",
+        "kitchen_expert_v3:L1:banana",
+        "kitchen_expert_v3:L2:banana",
+        "kitchen_expert_v3:L1:tomato",
+        "kitchen_expert_v3:R5:burger",
+        "kitchen_expert_v3:C04:burger",
+        "kitchen_expert_v3:R5:hotdog",
+        "kitchen_expert_v3:C04:hotdog",
+        "kitchen_expert_v3:D01:apple",
+        "kitchen_expert_v3:D06:apple:burger",
+    ]),
 }
 
 PER_CASE_SECONDS: dict[str, int] = {
     "kitchen_expert_v3:L1:apple": 60,
+    "kitchen_expert_v3:L1:pear": 60,
     "kitchen_expert_v3:L1:banana": 60,
+    "kitchen_expert_v3:L1:tomato": 60,
     "kitchen_expert_v3:R1:burger": 60,
+    "kitchen_expert_v3:R1:hotdog": 60,
     "kitchen_expert_v3:R2:burger": 60,
+    "kitchen_expert_v3:R2:hotdog": 60,
     "kitchen_expert_v3:R3:burger": 60,
     "kitchen_expert_v3:R4:burger": 60,
     "kitchen_expert_v3:R5:burger": 60,
+    "kitchen_expert_v3:R5:hotdog": 60,
     "kitchen_expert_v3:B1:apple:burger": 60,
     "kitchen_expert_v3:L2:apple": 120,
+    "kitchen_expert_v3:L2:pear": 120,
     "kitchen_expert_v3:L2:banana": 120,
+    "kitchen_expert_v3:L2:tomato": 120,
     "kitchen_expert_v3:C04:burger": 120,
+    "kitchen_expert_v3:C04:hotdog": 120,
     "kitchen_expert_v3:D01:apple": 180,
     "kitchen_expert_v3:D06:apple:burger": 180,
     "kitchen_expert_v3:C07:apple:burger": 180,
@@ -118,13 +144,39 @@ PER_CASE_SECONDS: dict[str, int] = {
     "kitchen_expert_v3:D09:apple:burger": 180,
 }
 
+PROMPT_MODES = ("canonical", "sequenced", "staged")
+
 
 def resolve_source(case_id: str, attempts_root: str | None) -> str | Path:
-    if attempts_root:
+    if attempts_root and case_id in CASE_SOURCES:
         h5_path = Path(attempts_root) / CASE_SOURCES[case_id]
         if h5_path.is_file():
             return h5_path
     return case_id
+
+
+def resolve_prompt_kwargs(case_id: str, prompt_mode: str = "canonical") -> dict:
+    """Resolve PolicyEnvironment prompt/stage_prompts kwargs for A/B prompt-mode eval."""
+    if prompt_mode not in PROMPT_MODES:
+        raise ValueError(f"Unknown prompt_mode {prompt_mode!r}; expected one of {PROMPT_MODES}")
+    if prompt_mode == "canonical":
+        return {}
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    from integration.kitchen.tasks.catalog import chain, known_cases
+    from integration.kitchen.tasks.language import instruction, sequenced_coarse_instruction
+
+    ns = case_id.split(":", 1)[0]
+    matched = [c for c in known_cases(ns) if c.get("case_id") == case_id]
+    if len(matched) != 1:
+        raise ValueError(f"Unknown case_id: {case_id!r}")
+    case = matched[0]
+    if prompt_mode == "sequenced":
+        return {"prompt": sequenced_coarse_instruction(case)}
+    skills = list(chain(case))
+    if len(skills) <= 1:
+        return {"prompt": instruction(skills[0], case)}
+    return {"stage_prompts": [instruction(s, case) for s in skills]}
 
 
 def run_worker(args: argparse.Namespace) -> None:
@@ -158,6 +210,7 @@ def run_worker(args: argparse.Namespace) -> None:
 
     try:
         review_size = (1280, 720)
+        prompt_kwargs = resolve_prompt_kwargs(args.case, getattr(args, "prompt_mode", "canonical"))
         env = PolicyEnvironment(
             source,
             render=True,
@@ -169,6 +222,7 @@ def run_worker(args: argparse.Namespace) -> None:
             state_gap_correction=True,
             review_video=bool(args.review_video),
             review_size=review_size,
+            **prompt_kwargs,
         )
         client = protocol.PolicyClient(args.host, int(args.port), timeout=180)
 
@@ -339,6 +393,7 @@ def run_suite(args: argparse.Namespace) -> None:
                     "--delay", str(args.delay),
                     "--host", args.host,
                     "--port", str(args.port),
+                    "--prompt-mode", args.prompt_mode,
                     "--out-dir", str(ep_dir),
                 ]
                 if args.attempts_root:
@@ -446,6 +501,7 @@ def main() -> None:
     p.add_argument("--delay", type=int, default=6)
     p.add_argument("--host", type=str, default="127.0.0.1")
     p.add_argument("--port", type=int, default=8001)
+    p.add_argument("--prompt-mode", type=str, choices=PROMPT_MODES, default="canonical")
     p.add_argument("--review-video", action="store_true")
     p.add_argument("--resume", action="store_true")
     args = p.parse_args()

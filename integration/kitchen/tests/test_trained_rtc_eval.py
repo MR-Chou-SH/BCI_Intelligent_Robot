@@ -4,7 +4,7 @@ import unittest
 from unittest import mock
 
 from integration.kitchen.vla.environment import ExpertPreparationFailed, PolicyEnvironment
-from integration.kitchen.vla.eval_trained_rtc import CASE_SOURCES, SUITES, resolve_source
+from integration.kitchen.vla.eval_trained_rtc import CASE_SOURCES, SUITES, resolve_prompt_kwargs, resolve_source
 
 
 class TestTrainedRTCEvalSupport(unittest.TestCase):
@@ -45,6 +45,28 @@ class TestTrainedRTCEvalSupport(unittest.TestCase):
         for cid in SUITES["all_16"][1]:
             self.assertIn(cid, CASE_SOURCES)
             self.assertEqual(resolve_source(cid, None), cid)
+
+    def test_counterfactual_suite_covers_all_six_objects_and_prompt_modes(self):
+        from integration.kitchen.tasks.catalog import known_cases
+        from integration.kitchen.tasks.execution import preparation_is_initial_settle
+        cases_by_id = {c["case_id"]: c for c in known_cases("kitchen_expert_v3")}
+        cf_ids = SUITES["counterfactual_12"][1]
+        self.assertEqual(len(cf_ids), 12)
+        seen_objects = set()
+        for cid in cf_ids:
+            case = cases_by_id[cid]
+            # Every counterfactual case must be settle-only so a fixed seed yields identical initial scenes.
+            self.assertTrue(preparation_is_initial_settle(case), cid)
+            if case.get("fruit"):
+                seen_objects.add(case["fruit"])
+            if case.get("meal"):
+                seen_objects.add(case["meal"])
+        self.assertEqual(seen_objects, {"apple", "pear", "banana", "tomato", "burger", "hotdog"})
+        self.assertEqual(resolve_prompt_kwargs("kitchen_expert_v3:D01:apple", "canonical"), {})
+        seq = resolve_prompt_kwargs("kitchen_expert_v3:D01:apple", "sequenced")
+        self.assertTrue(seq["prompt"].startswith("First, "))
+        stg = resolve_prompt_kwargs("kitchen_expert_v3:D01:apple", "staged")
+        self.assertEqual(len(stg["stage_prompts"]), 2)
 
 
 if __name__ == "__main__":

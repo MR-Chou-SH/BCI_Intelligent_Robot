@@ -43,6 +43,29 @@ class BasketCradleAndVisualsTests(unittest.TestCase):
         self.assertLess(radial_offset, .040, f"Apple rolled too far from basket center: {settled}")
         self.assertTrue(DeviceState(scene).in_basket("apple"))
 
+    def test_tray_bottom_uses_condim6_and_arrests_rolling_apple_inside_rim(self):
+        scene = build_scene(layout_id=LAYOUT, seed=0)
+        m, d = scene.model, scene.data
+        gid = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_GEOM, "tray_bottom")
+        self.assertGreaterEqual(gid, 0)
+        self.assertEqual(int(m.geom_condim[gid]), 6)
+        self.assertEqual(int(m.geom_priority[gid]), 1)
+        self.assertGreaterEqual(float(m.geom_friction[gid, 2]), .05)
+
+        # Place apple at left-half tray slot with horizontal velocity & spin (mimicking tray start/stop jerk).
+        tray_id = m.body("wood_tray").id
+        tray_pos = d.xpos[tray_id].copy()
+        jnt = m.joint("apple_free").id
+        qadr, dadr = int(m.jnt_qposadr[jnt]), int(m.jnt_dofadr[jnt])
+        d.qpos[qadr:qadr + 7] = [tray_pos[0] - .11, tray_pos[1], tray_pos[2] + .044, 1., 0., 0., 0.]
+        d.qvel[dadr:dadr + 6] = [-.24, .18, 0., 0., -3.5, 0.]
+        mujoco.mj_forward(m, d)
+        mujoco.mj_step(m, d, nstep=600)
+        from robot_arm.kitchen.registry import object_bounds
+        lo, hi = object_bounds(scene, "apple", frame_body="wood_tray")
+        self.assertTrue(np.all(lo[:2] >= [-.233, -.153]), f"Apple rolled past tray min rim: {lo[:2]}")
+        self.assertTrue(np.all(hi[:2] <= [.233, .153]), f"Apple rolled past tray max rim: {hi[:2]}")
+
     def test_fruit_procedural_textures_and_three_state_device_visuals(self):
         scene = build_scene(layout_id=LAYOUT, seed=0)
         m, d = scene.model, scene.data

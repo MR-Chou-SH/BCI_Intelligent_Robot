@@ -15,7 +15,7 @@ import numpy as np
 
 from robot_arm.kitchen.control import solve_ik, tcp_pose
 from robot_arm.kitchen.limits import joint_control_limits
-from integration.kitchen.planning.common import rz
+from integration.kitchen.planning.common import rz, solve_posture_ik
 
 FUNNEL_PROFILES = ("none", "p0")
 FUNNEL_SCHEMA = "kitchen_p0_funnel_v1"
@@ -59,12 +59,12 @@ def sample_start_arm_q(expert, side: str, rng: np.random.Generator, *,
         d_rot = (rz(math.radians(float(rng.uniform(-yaw_deg, yaw_deg))))
                  @ ry(math.radians(float(rng.uniform(-tilt_deg, tilt_deg))))
                  @ rx(math.radians(float(rng.uniform(-tilt_deg, tilt_deg)))))
-        res = solve_ik(view, side, tcp0 + offset, rot0 @ d_rot, max_iterations=350,
-                       position_tolerance=.001, rotation_tolerance=.01)
+        res = solve_posture_ik(view, side, tcp0 + offset, rot0 @ d_rot, max_iterations=350,
+                               position_tolerance=.001, rotation_tolerance=.01)
         if not res.success:
             continue
         q_cand = np.asarray(res.q, dtype=float)
-        if np.any(q_cand < lower + .02) or np.any(q_cand > upper - .02):
+        if np.any(q_cand < lower + .08) or np.any(q_cand > upper - .08):
             continue
         if float(np.max(np.abs(q_cand - q_ref))) > max_joint_delta:
             continue
@@ -102,8 +102,8 @@ def sample_pre_approach_pose(expert, side: str, anchor_pos: np.ndarray, anchor_r
                         if not all(int(g) in pads for g in p)], dtype=int)
 
     if target_q is None:
-        anchor_ik = solve_ik(view, side, np.asarray(anchor_pos), np.asarray(anchor_rot),
-                             max_iterations=400, position_tolerance=.0015, rotation_tolerance=.01)
+        anchor_ik = solve_posture_ik(view, side, np.asarray(anchor_pos), np.asarray(anchor_rot),
+                                     max_iterations=400, position_tolerance=.0015, rotation_tolerance=.01)
         if not anchor_ik.success:
             return None
         q_anchor = np.asarray(anchor_ik.q, dtype=float)
@@ -131,7 +131,7 @@ def sample_pre_approach_pose(expert, side: str, anchor_pos: np.ndarray, anchor_r
         except ValueError:
             continue
         q_end1 = np.asarray(leg1[-1], dtype=float)
-        if np.any(q_end1 < lower + .02) or np.any(q_end1 > upper - .02):
+        if np.any(q_end1 < lower + .08) or np.any(q_end1 > upper - .08):
             continue
 
         # Verify leg 2 (q_end1 -> anchor) stays on the same IK branch and is collision-free.
@@ -139,8 +139,8 @@ def sample_pre_approach_pose(expert, side: str, anchor_pos: np.ndarray, anchor_r
             scratch = expert.view()
             scratch.data.qpos[list(arm.qpos)] = q_end1
             mujoco.mj_forward(scratch.model, scratch.data)
-            r_anc = solve_ik(scratch, side, np.asarray(anchor_pos), np.asarray(anchor_rot),
-                             max_iterations=350, position_tolerance=.001, rotation_tolerance=.008)
+            r_anc = solve_posture_ik(scratch, side, np.asarray(anchor_pos), np.asarray(anchor_rot),
+                                     max_iterations=350, position_tolerance=.001, rotation_tolerance=.008)
             if not r_anc.success:
                 continue
             q_leg2_end = np.asarray(r_anc.q, dtype=float)
@@ -177,4 +177,4 @@ def sample_tray_slot_offset(name: str, rng: np.random.Generator) -> np.ndarray:
         return np.array([float(rng.uniform(-.010, .010)), float(rng.uniform(-.008, .008))])
     if name.endswith("_container"):
         return np.array([float(rng.uniform(-.012, .016)), float(rng.uniform(-.022, .022))])
-    return np.array([float(rng.uniform(-.020, .020)), float(rng.uniform(-.028, .028))])
+    return np.array([float(rng.uniform(-.012, .018)), float(rng.uniform(-.016, .016))])

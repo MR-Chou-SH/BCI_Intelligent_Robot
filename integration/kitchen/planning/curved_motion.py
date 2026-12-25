@@ -13,7 +13,9 @@ from robot_arm.kitchen.contact_v4 import BASKET_SUPPORT_GEOMS
 from robot_arm.kitchen.payload_geometry import CarriedGeometry
 from robot_arm.kitchen.contact import object_geom_ids
 from robot_arm.kitchen.control import solve_ik, tcp_pose
+from robot_arm.kitchen.limits import joint_control_limits
 from robot_arm.kitchen.registry import geometry_bounds, object_bounds
+from .common import path_kinematic_cost, solve_posture_ik
 
 
 def placement_tcp_goal(scene,side,name,support,desired_root_xy):
@@ -61,15 +63,17 @@ def joint_spline(points, speed, frames=None):
     return values,s,knots
 
 
-def bezier_positions(start, end, height, mode, spacing=.008,bend=0.):
+def bezier_positions(start, end, height, mode, spacing=.008,bend=0.,y_bow=0.):
     start,end=np.asarray(start),np.asarray(end)
     if mode=='approach':
         # Descend while translating. The terminal tangent aligns with the
         # vertical grasp; only the last 25mm use the acquire contract.
         pre=end+[0,0,.025]
-        controls=np.array([start,start+.35*(pre-start)+[0,0,height],pre+[0,0,.045+height*.3],pre])
+        controls=np.array([start,start+.35*(pre-start)+[0,y_bow,height],pre+[0,0,.045+height*.3],pre])
     else:
-        controls=np.array([start,start+[0,bend*(end[1]-start[1]),height],end+[0,0,height],end])
+        dy=(-abs(bend*(end[1]-start[1]))+y_bow) if y_bow<0. else bend*(end[1]-start[1])
+        dy2=min(0.,.35*dy) if y_bow!=0. else 0.
+        controls=np.array([start,start+[0,dy,height],end+[0,dy2,height],end])
     length=sum(np.linalg.norm(b-a) for a,b in zip(controls[:-1],controls[1:]))
     t=np.linspace(0,1,max(8,int(math.ceil(length/spacing)))+1)
     positions=((1-t[:,None])**3*controls[0]+3*(1-t[:,None])**2*t[:,None]*controls[1]
@@ -91,8 +95,9 @@ class _CarriedScratch(CarriedGeometry):
 
 
 def curve_candidates(scene, side, end, rotation, *, mode, payload=(), target=None, support=None,diagnostics=None):
-    """Yield only IK/geometry-checked curved routes; no live motion is advanced."""
+    """Yield IK/geometry-checked curved routes ranked to avoid joint limits and excess spin."""
     arm=scene.arms[side];m=scene.model
+    lower,upper=joint_control_limits(m,arm)
     geometry=_CarriedScratch(scene,scene.data.qpos,side,payload) if payload else CollisionGeometry(scene)
     carried=set().union(*(object_geom_ids(scene,n) for n in payload)) if payload else set()
     active={g for g in geometry.robot if m.body(int(m.geom_bodyid[g])).name.startswith(side+'_')}
@@ -115,25 +120,24 @@ def curve_candidates(scene, side, end, rotation, *, mode, payload=(), target=Non
     def clearance(q, near_end):
         selected=end_pairs if near_end else pairs
         return float(geometry.min_distance(q,selected)) if len(selected) else 1.
-    heights=(0.,.055,.11,.18) if mode=='approach' else (.07,.12,.18,.25,.30,.36)
-    options=[(height,bend) for bend in ((0.,.7) if mode=='carry' else (0.,)) for height in heights]
-    for height,bend in options:
-        positions,join=bezier_positions(start,np.asarray(end),height,mode,bend=bend)
+
+    def evaluate_option(height, bend, y_bow):
+        positions,join=bezier_positions(start,np.asarray(end),height,mode,bend=bend,y_bow=y_bow)
         data=mujoco.MjData(m);data.qpos[:]=scene.data.qpos
-        view=replace(scene,data=data);path=[data.qpos[list(arm.qpos)].copy()];minimum=1.;good=True
+        view=replace(scene,data=data);path=[data.qpos[list(arm.qpos)].copy()];minimum=1.
         for i,position in enumerate(positions[1:],1):
             fraction=min(1.,i/max(1,join)*1.5)
             fraction=fraction*fraction*(3-2*fraction)
             quat=(1-fraction)*qa+fraction*qb;quat/=np.linalg.norm(quat)
             mat=np.empty(9);mujoco.mju_quat2Mat(mat,quat)
-            result=solve_ik(view,side,position,mat.reshape(3,3),max_iterations=400,
-                            position_tolerance=.0003,rotation_tolerance=.004)
+            result=solve_posture_ik(view,side,position,mat.reshape(3,3),max_iterations=400,
+                                    position_tolerance=.0003,rotation_tolerance=.004)
             if not result.success:
-                result=solve_ik(view,side,position,mat.reshape(3,3),max_iterations=700,
-                                position_tolerance=.0015,rotation_tolerance=.008)
+                result=solve_posture_ik(view,side,position,mat.reshape(3,3),max_iterations=700,
+                                        position_tolerance=.0015,rotation_tolerance=.008)
             if not result.success:
-                if diagnostics is not None:diagnostics.append({'height':height,'index':i,'reason':'IK','position_error':result.position_error})
-                good=False;break
+                if diagnostics is not None:diagnostics.append({'height':height,'bend':bend,'y_bow':y_bow,'index':i,'reason':'IK','position_error':result.position_error})
+                return None
             previous=data.qpos.copy();candidate=previous.copy();candidate[list(arm.qpos)]=result.q
             near=i>=join if mode=='approach' else np.linalg.norm(position-end)<.018
             samples=max(1,int(math.ceil(np.max(np.abs(result.q-path[-1]))/.025)))
@@ -145,11 +149,40 @@ def curve_candidates(scene, side, end, rotation, *, mode, payload=(), target=Non
                         selected=end_pairs if near else pairs
                         distances=geometry.distances(previous+(candidate-previous)*alpha,selected)
                         pair=selected[int(np.argmin(distances))]
-                        diagnostics.append({'height':height,'index':i,'reason':'clearance','pair':[m.geom(int(g)).name for g in pair],'distance_m':distance})
-                    good=False;break
-            if not good:break
+                        diagnostics.append({'height':height,'bend':bend,'y_bow':y_bow,'index':i,'reason':'clearance','pair':[m.geom(int(g)).name for g in pair],'distance_m':distance})
+                    return None
             data.qpos[:]=candidate;path.append(result.q.copy())
-        if good:
-            # Carry support contact is only intentional on the final approach.
-            contact_index=join if mode=='approach' else max(1,len(path)-4)
-            yield path,contact_index,clearance,{'mode':mode,'height_m':height,'bend':bend,'waypoints':len(path),'sampled_minimum_m':minimum}
+        contact_index=join if mode=='approach' else max(1,len(path)-4)
+        cost,min_margin,path_len,max_span=path_kinematic_cost(path,lower,upper)
+        details={'mode':mode,'height_m':height,'bend':bend,'waypoints':len(path),
+                 'sampled_minimum_m':minimum,'min_joint_margin_rad':round(min_margin,4),
+                 'joint_path_rad':round(path_len,3)}
+        if y_bow!=0.:details['y_bow_m']=y_bow
+        return cost,min_margin,max_span,(path,contact_index,clearance,details)
+
+    heights=(0.,.055,.11,.18) if mode=='approach' else (.07,.12,.16,.20,.25,.30,.36)
+    families=((0.,0.),(0.,-.08)) if mode=='approach' else ((0.,0.),(.7,-.06),(1.05,-.10),(.7,0.))
+    primary_winners=[]
+    tested=set()
+    for bend,y_bow in families:
+        for height in heights:
+            tested.add((height,bend,y_bow))
+            res=evaluate_option(height,bend,y_bow)
+            if res is None:
+                continue
+            cost,min_margin,max_span,payload_tuple=res
+            if mode=='approach' and bend==0. and y_bow==0. and min_margin>=.22 and max_span<=1.45:
+                yield payload_tuple
+                break
+            primary_winners.append((cost,payload_tuple))
+            break
+    primary_winners.sort(key=lambda item:item[0])
+    for _,payload_tuple in primary_winners:
+        yield payload_tuple
+    for bend,y_bow in families:
+        for height in heights:
+            if (height,bend,y_bow) in tested:
+                continue
+            res=evaluate_option(height,bend,y_bow)
+            if res is not None:
+                yield res[3]

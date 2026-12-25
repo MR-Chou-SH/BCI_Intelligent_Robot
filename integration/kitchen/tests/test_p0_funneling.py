@@ -101,6 +101,20 @@ class P0FunnelingTests(unittest.TestCase):
         self.assertGreaterEqual(perturbed_count, 3)
         self.assertGreater(float(np.linalg.norm(np.ptp(np.asarray(left_tcps), axis=0))), .030)
 
+    def test_r2_preparation_heats_meal_so_green_lamp_matches_composite_markov_state(self):
+        from integration.kitchen.tasks.catalog import known_cases
+        case = next(c for c in known_cases("kitchen_expert_v3") if c["case_id"] == "kitchen_expert_v3:R2:burger")
+        p = KitchenPlatform(layout=LAYOUT, seed=0, initialization_profile="research", record_physics=False)
+        try:
+            expert = KitchenExpert(p, LocalPlannerClient(p), motion_profile="faster", funnel_profile="none")
+            expert.prepare(case)
+            dev = p.controller.devices
+            self.assertTrue(dev.meal_ready("burger_container"))
+            self.assertIn("burger_container", dev.heated)
+            self.assertGreaterEqual(dev.angle("microwave_hinge"), math.radians(90.))
+        finally:
+            p.close()
+
 
 if __name__ == "__main__":
     unittest.main()
