@@ -29,9 +29,10 @@ class DeliveryCatalogTests(unittest.TestCase):
         calls=[]
         fake=SimpleNamespace(mark=lambda *a,**kw:None,wait=lambda *a:None,
             open_door=lambda:calls.append('open'),close_door=lambda:calls.append('close'),
+            heat_open=lambda meal:calls.append(('heat_open',meal)),
             meal=lambda meal,destination:calls.append((meal,destination)))
         case=self.case('D03');TaskExecution.prepare(fake,case)
-        self.assertEqual(calls,['open',(case['meal'],'oven')])
+        self.assertEqual(calls,['open',(case['meal'],'oven'),'close',('heat_open',case['meal'])])
 
     def test_delivered_tray_does_not_mask_lost_food_or_heat_marker(self):
         case=self.case('D09');quality=Mock();quality.failures=[];quality.tray_tilt_peak=0.

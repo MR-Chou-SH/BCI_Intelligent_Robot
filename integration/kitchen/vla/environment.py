@@ -97,31 +97,58 @@ class PolicyEnvironment:
                 pad_friction is not None and not 0.1 <= pad_friction <= 10.):
             raise ValueError('pad_friction must be in [0.1, 10] or None')
         self.criteria = CRITERIA[criteria]
-        trajectory = Path(trajectory)
-        ep = policy_episode(trajectory)
-        data = read_compact(trajectory)
-        report = json.loads(trajectory.with_name('report.json').read_text())
-        self.case = data['task']
-        from integration.kitchen.tasks.catalog import ATOMIC
-        task = self.case['task']
-        self.composite = task not in ATOMIC
-        # Fresh seeds: when the recorded episode's preparation is only the one-second
-        # initial settle (L1/L2/R5, empty B1, D01/D02/D06-D09), reset(seed)+500
-        # substeps reproduces the recorded initial state exactly. Atomic tasks whose
-        # preparation opens the oven, loads it or loads the tray (R1-R4, loaded B1)
-        # run the collection expert's own prepare() for the new seed instead, under
-        # the same controller as collection (see _expert_preparation). Composites
-        # with such a preparation (D03) stay recorded-only.
+        from integration.kitchen.tasks.catalog import ATOMIC, known_cases
         from integration.kitchen.tasks.execution import preparation_is_initial_settle
-        settle_only = preparation_is_initial_settle(self.case)
-        if initial_seed is not None and self.composite and not settle_only:
-            raise ValueError('Fresh initial seeds need a preparation that only settles; '
-                             f'{task} moves objects or the door during preparation')
-        if initial_seed is not None and (report['initialization_profile'] != 'research'
-                or type(initial_seed) is not int or not 0 <= initial_seed < 2**32):
-            raise ValueError('Fresh initial seed requires research profile and uint32 seed')
-        self.platform = restored_platform(data, None, report['initialization_profile'], report['seed'])
-        self.camera = None
+        from integration.kitchen.tasks.language import coarse_instruction
+
+        is_case_id = isinstance(trajectory, str) and ':' in trajectory and not Path(trajectory).exists()
+        if is_case_id:
+            if initial_seed is None or type(initial_seed) is not int or not 0 <= initial_seed < 2**32:
+                raise ValueError('Direct case_id PolicyEnvironment requires uint32 initial_seed')
+            namespace = trajectory.split(':', 1)[0]
+            matched = [c for c in known_cases(namespace) if c.get('case_id') == trajectory]
+            if len(matched) != 1:
+                raise ValueError(f'Unknown case_id: {trajectory!r}')
+            self.case = dict(matched[0])
+            task = self.case['task']
+            self.composite = task not in ATOMIC
+            settle_only = preparation_is_initial_settle(self.case)
+            if self.composite and not settle_only:
+                raise ValueError('Fresh initial seeds need a preparation that only settles; '
+                                 f'{task} moves objects or the door during preparation')
+            from robot_arm.kitchen.platform import KitchenPlatform
+            self.platform = KitchenPlatform(layout='kitchen_v3_norice_candidate_013',
+                                            seed=initial_seed,
+                                            initialization_profile='research', data_root=None,
+                                            record_physics=False)
+            default_coarse_prompt = coarse_instruction(self.case)
+            recorded_seed = initial_seed
+        else:
+            trajectory = Path(trajectory)
+            ep = policy_episode(trajectory)
+            data = read_compact(trajectory)
+            report = json.loads(trajectory.with_name('report.json').read_text())
+            self.case = data['task']
+            task = self.case['task']
+            self.composite = task not in ATOMIC
+            # Fresh seeds: when the recorded episode's preparation is only the one-second
+            # initial settle (L1/L2/R5, empty B1, D01/D02/D06-D09), reset(seed)+500
+            # substeps reproduces the recorded initial state exactly. Atomic tasks whose
+            # preparation opens the oven, loads it or loads the tray (R1-R4, loaded B1)
+            # run the collection expert's own prepare() for the new seed instead, under
+            # the same controller as collection (see _expert_preparation). Composites
+            # with such a preparation (D03) stay recorded-only.
+            settle_only = preparation_is_initial_settle(self.case)
+            if initial_seed is not None and self.composite and not settle_only:
+                raise ValueError('Fresh initial seeds need a preparation that only settles; '
+                                 f'{task} moves objects or the door during preparation')
+            if initial_seed is not None and (report['initialization_profile'] != 'research'
+                    or type(initial_seed) is not int or not 0 <= initial_seed < 2**32):
+                raise ValueError('Fresh initial seed requires research profile and uint32 seed')
+            self.platform = restored_platform(data, None, report['initialization_profile'], report['seed'])
+            default_coarse_prompt = ep['annotation']['coarse_instruction']
+            recorded_seed = report['seed']
+        self.camera, self.review = None, None
         try:
             self.preparation = None
             if initial_seed is not None and settle_only:
@@ -139,7 +166,7 @@ class PolicyEnvironment:
                 self.preparation = self._expert_preparation(initial_seed)
             self.initial_seed = initial_seed
             # Scene identity for captions: the fresh research seed, else the recorded one.
-            self.scene_seed = initial_seed if initial_seed is not None else report['seed']
+            self.scene_seed = initial_seed if initial_seed is not None else recorded_seed
             self.case_id = self.case.get('case_id', self.case['task'])
             self.grip = {**self._apply_grip(pad_friction), **self._apply_gripper_stiffness(gripper_stiffness),
                          'state_gap_correction': state_gap_correction}
@@ -166,7 +193,7 @@ class PolicyEnvironment:
             self.quality.start(self.case['task'])
             # Default: the episode's coarse instruction, exactly as trained. An override
             # lets an evaluation issue one stage's instruction instead (see rollout --prompt).
-            self.prompt = ep['annotation']['coarse_instruction'] if prompt is None else prompt
+            self.prompt = default_coarse_prompt if prompt is None else prompt
             self.prompt_source = 'episode_coarse' if prompt is None else 'override'
             # Staged instructions repeat training's fine-instruction mode: one instruction
             # per stage, swapped when the stage's own completion predicate first holds.
@@ -337,7 +364,7 @@ class PolicyEnvironment:
             raise RuntimeError(f'Policy initial reset failed: {reply}')
         started = self.platform.controller.tick
         expert = KitchenExpert(self.platform, client, wall_seconds=self.PREPARATION_WALL_SECONDS,
-                               motion_profile=self.PREPARATION_MOTION_PROFILE)
+                               motion_profile=self.PREPARATION_MOTION_PROFILE, funnel_profile="none")
         try:
             expert.prepare(self.case)
         except ExpertFailure as error:
@@ -415,10 +442,11 @@ class PolicyEnvironment:
         return True
 
     def close(self):
-        if self.review:
+        if getattr(self, 'review', None):
             self.review.close()
         for camera in (*getattr(self, 'review_wrists', {}).values(), *getattr(self, 'live_wrists', {}).values()):
             camera.close()
-        if self.camera:
+        if getattr(self, 'camera', None):
             self.camera.close()
-        self.platform.close()
+        if getattr(self, 'platform', None):
+            self.platform.close()

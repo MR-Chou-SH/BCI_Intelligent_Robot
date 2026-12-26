@@ -25,14 +25,35 @@ def case_samples(plan, case):
     return plan['samples'][case['case_id']] if 'samples' in plan else plan['samples_per_case']
 
 
-def instruction_samples(selected, per_instruction):
+ATOMIC_BOOST_MULTIPLIERS = {
+    'B1': 3.0,   # 1 shared prompt across 15 loads: 40 -> 120 total (8 per load)
+    'R3': 2.25,  # 1 shared prompt across 3 occupancies: 40 -> 90 total (30 per occupancy)
+    'R1': 1.5,   # 2 meal prompts: 40 -> 60 per meal (120 total)
+    'R2': 1.5,   # 2 meal prompts: 40 -> 60 per meal (120 total)
+    'R4': 1.5,   # 2 meal prompts: 40 -> 60 per meal (120 total)
+}
+
+
+def instruction_samples(selected, per_instruction, *, atomic_boost=False):
     """N samples per distinct coarse instruction; cases sharing an instruction
-    (B1 tray loads, R3 oven occupancy) split them, rounded up per case."""
+    (B1 tray loads, R3 oven occupancy) split them, rounded up per case.
+    When atomic_boost=True, under-sampled standalone atomic skills receive
+    proportional quota boosts."""
     from integration.kitchen.tasks.language import coarse_instruction
     groups = {}
+    group_tasks = {}
     for case in selected:
-        groups.setdefault(coarse_instruction(case), []).append(case['case_id'])
-    return {case_id: -(-per_instruction // len(ids)) for ids in groups.values() for case_id in ids}
+        prompt = coarse_instruction(case)
+        groups.setdefault(prompt, []).append(case['case_id'])
+        group_tasks[prompt] = case['task']
+    result = {}
+    for prompt, ids in groups.items():
+        mult = ATOMIC_BOOST_MULTIPLIERS.get(group_tasks[prompt], 1.0) if atomic_boost else 1.0
+        quota = max(1, round(per_instruction * mult))
+        per_case = -(-quota // len(ids))
+        for case_id in ids:
+            result[case_id] = per_case
+    return result
 
 
 def slots(plan):
@@ -158,6 +179,8 @@ def main(argv=None):
         help='samples for every selected case (default 2)')
     parser.add_argument('--samples-per-instruction', type=int,
         help='samples per distinct coarse instruction; cases sharing one split them')
+    parser.add_argument('--atomic-boost', action='store_true',
+        help='with --samples-per-instruction, boost standalone B1 (3x), R3 (2.25x), and R1/R2/R4 (1.5x)')
     parser.add_argument('--max-attempts', type=int, default=3)
     parser.add_argument('--base-seed', type=int, default=0)
     parser.add_argument('--jobs', type=int, default=2)
@@ -186,6 +209,8 @@ def main(argv=None):
         parser.error('Use 1..4 unique optimization factors >1 and <=5')
     if args.samples_per_case is not None and args.samples_per_instruction is not None:
         parser.error('Use either --samples-per-case or --samples-per-instruction')
+    if args.atomic_boost and args.samples_per_instruction is None:
+        parser.error('--atomic-boost requires --samples-per-instruction')
     if args.samples_per_case is None and args.samples_per_instruction is None:
         args.samples_per_case = 2
     count = args.samples_per_case if args.samples_per_instruction is None else args.samples_per_instruction
@@ -201,7 +226,9 @@ def main(argv=None):
         sampling = {'samples_per_case': args.samples_per_case}
     else:
         sampling = {'samples_per_instruction': args.samples_per_instruction,
-                    'samples': instruction_samples(selected, args.samples_per_instruction)}
+                    **({'atomic_boost': True} if args.atomic_boost else {}),
+                    'samples': instruction_samples(selected, args.samples_per_instruction,
+                                                   atomic_boost=args.atomic_boost)}
     target = sum(case_samples(sampling, case) for case in selected)
     if args.base_seed + target * args.max_attempts > 2**32:
         parser.error('Invalid collection bounds; see --help')

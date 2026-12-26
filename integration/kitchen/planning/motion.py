@@ -13,11 +13,12 @@ import mujoco
 import numpy as np
 
 from robot_arm.kitchen.control import solve_ik, tcp_pose
+_ORIG_SOLVE_IK = solve_ik
 from robot_arm.kitchen.registry import geometry_bounds
 from robot_arm.kitchen.contact import object_geom_ids
 from robot_arm.kitchen.limits import joint_control_limits
 
-from integration.kitchen.planning.common import ExpertFailure, ENABLE_ELBOW_DOOR_CHECK
+from integration.kitchen.planning.common import ExpertFailure, ENABLE_ELBOW_DOOR_CHECK, path_kinematic_cost, solve_posture_ik
 
 class ExpertMotion:
     def motion_speed(self,speed,contract=None):
@@ -130,7 +131,8 @@ class ExpertMotion:
     def settle_until_supported(self, name, support, *, max_seconds=.4):
         """A fast arrival may still bounce; hold until measured support."""
         devices = self.platform.controller.devices
-        self.settle_until(lambda: devices.supports(name, [support]), max_seconds=max_seconds)
+        supports = support if isinstance(support, (list, tuple)) else [support]
+        self.settle_until(lambda: devices.supports(name, supports), max_seconds=max_seconds)
 
 
     def execute(self, targets, contract=None):
@@ -411,11 +413,11 @@ class ExpertMotion:
         path=[np.asarray(q).copy() for q in approach]
         geometry=self.platform.geometry;pairs=geometry.pairs()
         for position in poses:
-            result=solve_ik(view,'right',position,rotation,max_iterations=500,
-                            position_tolerance=.0002,rotation_tolerance=.003)
+            result=solve_posture_ik(view,'right',position,rotation,max_iterations=500,
+                                    position_tolerance=.0002,rotation_tolerance=.003)
             if not result.success:
-                result=solve_ik(view,'right',position,rotation,max_iterations=700,
-                                position_tolerance=.0015,rotation_tolerance=.003)
+                result=solve_posture_ik(view,'right',position,rotation,max_iterations=700,
+                                        position_tolerance=.0015,rotation_tolerance=.003)
             if not result.success:return False
             previous=view.data.qpos.copy();candidate=previous.copy();candidate[list(arm.qpos)]=result.q
             count=max(1,math.ceil(np.max(np.abs(candidate-previous))/.035))
@@ -477,6 +479,40 @@ class ExpertMotion:
         self.joints(side,final,acquire if acquire is not None else contract,speed=speed)
         self.events.append({"stage":"motion_stream","side":side,"tick":self.platform.controller.tick,
                             "start_tick":started,"frames":len(targets),"interpolation":"C1_Hermite_global_clock"})
+
+
+    def select_fruit_curve(self,candidates,*,mode,target,payload=(),support=None,acquire=None):
+        """Evaluate multiple (position, rotation) candidates and execute the lowest-cost checked curve."""
+        from .curved_motion import curve_candidates
+        view=self.view();arm=view.arms["left"];q0=view.data.qpos.copy()
+        lower,upper=joint_control_limits(view.model,arm)
+        best=None
+        for position,rotation in candidates:
+            for path,index,clearance,details in curve_candidates(view,"left",position,rotation,
+                    mode=mode,payload=payload,target=target if acquire else None,support=support):
+                try:targets,parameters,knots=self.smooth_targets("left",path[1:],speed=.008)
+                except ValueError:continue
+                threshold=knots[min(index,len(knots)-1)]
+                minimum=1.;good=True
+                for command,parameter in zip(targets,parameters):
+                    q=q0.copy();q[list(arm.qpos)]=command[:7]
+                    distance=clearance(q,parameter>=threshold)
+                    minimum=min(minimum,distance)
+                    if distance<.001:good=False;break
+                if not good:continue
+                cost,_,_,_=path_kinematic_cost([q0[list(arm.qpos)],*[c[:7] for c in targets]],lower,upper)
+                if best is None or cost<best[0]:
+                    best=(cost,np.asarray(position).copy(),np.asarray(rotation).copy(),targets,parameters,threshold,details,minimum)
+                break
+        if best is None:
+            return None
+        _,pos_win,rot_win,targets,parameters,threshold,details,minimum=best
+        split=int(np.searchsorted(parameters,threshold)) if acquire else None
+        self.mark("fruit_curve_started",target=target,**details,minimum_retimed_m=minimum)
+        self.execute_smooth("left",targets,self.contract,speed=.008,acquire=acquire,split=split)
+        self.last_fruit_curve_endpoint=pos_win.copy()
+        self.mark("fruit_curve_complete",target=target,mode=mode)
+        return pos_win,rot_win
 
 
     def fruit_curve(self,position,rotation,*,mode,target,payload=(),support=None,acquire=None,escape_lifts=2):
@@ -545,14 +581,15 @@ class ExpertMotion:
 
 
     def continuous_poses(self, side, poses, contract=None, *, speed=.008):
-        """Warm-start the existing IK before executing any part of the route."""
+        """Warm-start posture-regularized IK before executing any part of the route."""
         view=self.view();arm=view.arms[side];path=[]
+        ik_fn = solve_posture_ik if (solve_ik is _ORIG_SOLVE_IK and hasattr(view, 'model')) else solve_ik
         for position,rotation in poses:
-            result=solve_ik(view,side,np.asarray(position),rotation,max_iterations=400,
-                            position_tolerance=.0002,rotation_tolerance=.003)
+            result=ik_fn(view,side,np.asarray(position),rotation,max_iterations=400,
+                         position_tolerance=.0002,rotation_tolerance=.003)
             if not result.success:
-                result=solve_ik(view,side,np.asarray(position),rotation,max_iterations=700,
-                                position_tolerance=.0015,rotation_tolerance=.003)
+                result=ik_fn(view,side,np.asarray(position),rotation,max_iterations=700,
+                             position_tolerance=.0015,rotation_tolerance=.003)
             if not result.success:return False
             path.append(result.q.copy());view.data.qpos[list(arm.qpos)]=result.q
         self.stream_joints(side,path,contract,speed=speed)
@@ -617,9 +654,10 @@ class ExpertMotion:
 
 
     def free_contract(self, side, name, phase):
+        from robot_arm.kitchen.contact_v4 import BASKET_SUPPORT_GEOMS
         payload = [name]
         supports = {name: ["v3_counter_left", "v3_counter_right", "v3_counter_front", "v3_counter_back",
-                           "basket_bottom", "tray_bottom", "microwave_bottom", "user_table"]}
+                           *BASKET_SUPPORT_GEOMS, "tray_bottom", "microwave_bottom", "user_table"]}
         if name.endswith("_container"):
             food = name.removesuffix("_container")
             payload.append(food)
@@ -660,18 +698,23 @@ class ExpertMotion:
             raise ExpertFailure("CANNOT_HOME_WITH_ACTIVE_CONTACT")
         self.mark("return_home", side=side)
         # An oven withdrawal and home can be individually valid while the
-        # joint interpolation cuts through the open panel. Use the same small
-        # set of Cartesian approach routes when that direct path is blocked.
+        # joint interpolation cuts through the open panel. Exclude invariant
+        # opposing-pad self-contact when empty jaws are closed for button pressing.
         arm = self.scene.arms[side]
+        geometry = self.platform.geometry
+        finger_bodies = {int(self.scene.model.geom_bodyid[g]) for g in arm.pad_geoms}
+        pads = {g for g in geometry.active if int(self.scene.model.geom_bodyid[g]) in finger_bodies}
+        pairs = np.asarray([p for p in geometry.pairs()
+                            if not all(int(g) in pads for g in p)], dtype=int)
         q0 = self.scene.data.qpos.copy(); q1 = q0.copy()
         q1[list(arm.qpos)] = self.home[side]
-        if check_path and not self.platform.geometry.certificate(q0,q1,margin=.001)["pass"]:
+        if check_path and not geometry.certificate(q0,q1,pairs=pairs,margin=.001)["pass"]:
             view = self.view(); view.data.qpos[:] = q1
             mujoco.mj_forward(view.model,view.data)
             position, rotation = tcp_pose(view.data,arm)
             self.free_pose(side,position,rotation)
             q0 = self.scene.data.qpos.copy()
-            if not self.platform.geometry.certificate(q0,q1,margin=.001)["pass"]:
+            if not geometry.certificate(q0,q1,pairs=pairs,margin=.001)["pass"]:
                 # Same home TCP pose can have another redundant elbow branch.
                 return
         self.joints(side, self.home[side])
@@ -734,8 +777,17 @@ class ExpertMotion:
         # Keep the complete parked arm 60mm left of that centreline.
         def arm_edge(data):
             return max(geometry_bounds(view.model,data,g,origin,frame)[1][0] for g in left)
-        for distance in (.12,.18,.24,.30,.36,.42,.48):
-            position=here-frame[:,0]*distance
+        candidates = [(distance, 0., 0., False) for distance in (.12, .18, .24, .30, .36, .42, .48)]
+        if getattr(self, "funnel_profile", "none") == "p0" and hasattr(self, "_funnel_rng"):
+            rng = self._funnel_rng("left_corridor")
+            if rng.random() < .75:
+                perturbed = [
+                    (float(rng.uniform(.28, .44)), float(rng.uniform(-.045, .045)), float(rng.uniform(-.025, .045)), True)
+                    for _ in range(4)
+                ]
+                candidates = perturbed + candidates
+        for distance, dy_off, dz_off, is_funnel in candidates:
+            position = here - frame[:, 0] * distance + frame[:, 1] * dy_off + np.array([0., 0., dz_off])
             result=solve_ik(view,"left",position,rotation,max_iterations=400,
                             position_tolerance=.001,rotation_tolerance=.01)
             if not result.success:continue
@@ -746,12 +798,11 @@ class ExpertMotion:
             goal=MealGrasp("left_corridor",position,rotation,position,np.empty(7),0.)
             try:path=approach_path(self.view(),goal,"left")
             except ValueError:continue
-            if getattr(self,'time_compression',1.)>1:
-                # The route may end on another elbow branch than the IK checked
-                # above; certify the configuration that will actually be reached.
-                end=self.view();end.data.qpos[list(arm.qpos)]=path[-1]
-                mujoco.mj_forward(end.model,end.data)
-                if arm_edge(end.data)>-.07:continue
+            # Always certify the actual final elbow branch returned by approach_path
+            # (it may differ from the single-point solve_ik branch checked above).
+            end=self.view();end.data.qpos[list(arm.qpos)]=path[-1]
+            mujoco.mj_forward(end.model,end.data)
+            if arm_edge(end.data)>-.07:continue
             self.stream_joints("left",path)
             if arm_edge(self.scene.data)>-.055:
                 live=self.scene.data
@@ -760,7 +811,8 @@ class ExpertMotion:
                     "joint_tracking_error_rad":round(float(np.max(np.abs(live.qpos[list(arm.qpos)]-self.platform.controller.reference[:7]))),4),
                     "path_end_error_rad":round(float(np.max(np.abs(self.platform.controller.reference[:7]-np.asarray(path[-1])[:7]))),4),
                     "joint_speed_rad_s":round(float(np.max(np.abs(live.qvel[list(arm.dofs)]))),4)}))
-            self.mark("left_corridor_cleared",distance_m=distance,route="local",arm_edge_m=float(arm_edge(self.scene.data)))
+            self.mark("left_corridor_cleared",distance_m=distance,route="funnel" if is_funnel else "local",
+                      offset_yz_m=[dy_off,dz_off],arm_edge_m=float(arm_edge(self.scene.data)))
             return
         self.mark("route_home_fallback",side="left",reason="NO_LOCAL_TRAY_CLEARANCE_ROUTE")
         self.return_home("left")

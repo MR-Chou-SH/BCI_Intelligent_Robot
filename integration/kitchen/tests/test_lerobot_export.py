@@ -68,6 +68,26 @@ class LeRobotExportTests(unittest.TestCase):
         self.assertEqual(len(FakeWriter.instance.episodes[0]),4)
         self.assertTrue(all(f['task']=='Wash fruit. Then heat food.' for f in FakeWriter.instance.episodes[0]))
 
+    def test_atomic_and_hierarchical_export_views_split_primitive_stages(self):
+        ep = self.episode()
+        ep['annotation']['sequenced_coarse_instruction'] = 'First, wash fruit. Then, heat food.'
+        ep['atomic_segments'] = [
+            {'instruction': 'Wash fruit.', 'hierarchical_instruction': 'Task: First, wash fruit. Current step: Wash fruit.',
+             'export_start': 0, 'export_end': 1},
+            {'instruction': 'Load oven.', 'hierarchical_instruction': 'Task: First, wash fruit. Current step: Load oven.',
+             'export_start': 1, 'export_end': 3},
+            {'instruction': 'Press start.', 'hierarchical_instruction': 'Task: First, wash fruit. Current step: Press start.',
+             'export_start': 3, 'export_end': 4},
+        ]
+        with tempfile.TemporaryDirectory() as temporary, patch.object(converter, 'policy_episode', return_value=ep):
+            converter.export([Path('raw.h5')], Path(temporary) / 'atomic_ds', 'atomic', writer_class=FakeWriter)
+            self.assertEqual([e[0]['task'] for e in FakeWriter.instance.episodes],
+                             ['Wash fruit.', 'Load oven.', 'Press start.'])
+            self.assertEqual([len(e) for e in FakeWriter.instance.episodes], [1, 2, 1])
+            converter.export([Path('raw.h5')], Path(temporary) / 'hier_ds', 'hierarchical', writer_class=FakeWriter)
+            self.assertTrue(all(e[0]['task'].startswith('Task: First, wash fruit. Current step: ')
+                                for e in FakeWriter.instance.episodes))
+
     def test_policy_state_uses_measured_preaction_robot_only_and_handles_midframe_actions(self):
         data={'metadata':{'action_hz':25,'physics_hz':500,'arm_qpos_indices':list(range(14))},
             'start_tick':100,'end_tick':160,'actions/tick':np.array([100,110,120,140]),

@@ -49,6 +49,8 @@ def main():
     parser.add_argument('--backend', choices=('smolvla', 'openpi'), default='smolvla')
     parser.add_argument('--config-name', default='pi05_kitchen_bci', help='openpi training config of the checkpoint')
     parser.add_argument('--num-steps', type=int, help='openpi flow-matching steps (default: model default)')
+    parser.add_argument('--rtc-mode', choices=('guided', 'trained'), default='guided',
+                        help='openpi RTC mode when --rtc is enabled')
     parser.add_argument('--rtc-max-guidance-weight', type=float, default=10.0,
                         help='openpi RTC GUIDED guidance weight cap')
     parser.add_argument('--device', default='cuda')
@@ -65,7 +67,8 @@ def main():
     if args.backend == 'openpi':
         from .openpi_backend import OpenpiBackend
         backend = OpenpiBackend(args.config_name, args.checkpoint, device=args.device, num_steps=args.num_steps,
-                                seed=args.seed, rtc=args.rtc, execution_horizon=args.execution_horizon,
+                                seed=args.seed, rtc=args.rtc, rtc_mode=args.rtc_mode,
+                                execution_horizon=args.execution_horizon,
                                 rtc_max_guidance_weight=args.rtc_max_guidance_weight)
     else:
         from .smolvla import SmolBackend

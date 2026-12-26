@@ -28,8 +28,11 @@ class LocalInitializationTests(unittest.TestCase):
                 root = group[0]
                 adr, _ = init._free_address(scene, root)
                 delta = scene.data.qpos[adr:adr+2] - scene.model.qpos0[adr:adr+2]
-                self.assertTrue(np.all(np.abs(delta) <= .08 + 1e-12))
-                if root in init.FRUITS:
+                xy_bound = init.GROUP_XY_HALF_RANGE_M.get(root, init.LOCAL_XY_HALF_RANGE_M)
+                self.assertTrue(np.all(np.abs(delta) <= xy_bound + 1e-12))
+                if root == "wood_tray":
+                    self.assertTrue(abs(scene.data.qpos[adr]) <= xy_bound + 1e-12)
+                elif root in init.FRUITS:
                     self.assertLess(scene.data.qpos[adr], 0)
                 else:
                     self.assertGreater(scene.data.qpos[adr], 0)

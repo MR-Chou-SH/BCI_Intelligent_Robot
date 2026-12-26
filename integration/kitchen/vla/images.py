@@ -53,8 +53,9 @@ def active_views(rig):
 def device_visual_contract():
     """Identify derived RGB appearance separately from the unchanged physics."""
     import hashlib
+    from robot_arm.kitchen.device_visuals import DEVICE_VISUALS_VERSION
     source = Path(__file__).parents[3]/'robot_arm/kitchen/device_visuals.py'
-    return {'schema': 'kitchen_device_visuals_v1',
+    return {'schema': DEVICE_VISUALS_VERSION,
             'implementation_sha256': hashlib.sha256(source.read_bytes()).hexdigest()}
 
 

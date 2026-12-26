@@ -96,7 +96,7 @@ class OpenpiBackend:
     """openpi π0.5 checkpoint behind the kitchen protocol's backend interface."""
 
     def __init__(self, config_name, checkpoint, *, device='cuda', num_steps=None, seed=0, rtc=False,
-                 rtc_max_guidance_weight=10.0, execution_horizon=10):
+                 rtc_mode='guided', rtc_max_guidance_weight=10.0, execution_horizon=10):
         import jax
 
         from .images import camera_rig
@@ -105,10 +105,17 @@ class OpenpiBackend:
         self.rig = camera_rig()
         if execution_horizon is not None and not 1 <= execution_horizon <= 50:
             raise ValueError('execution_horizon must be1..50')
+        if rtc_mode not in ('guided', 'trained'):
+            raise ValueError("rtc_mode must be 'guided' or 'trained'")
         self.rtc = bool(rtc)
+        self.rtc_mode = rtc_mode if self.rtc else None
         if self.rtc:
             from openpi.models import rtc as _rtc
-            self.rtc_config = _rtc.RTCConfig(mode=_rtc.RTCMode.GUIDED, max_guidance_weight=float(rtc_max_guidance_weight))
+            if rtc_mode == 'trained':
+                self.rtc_config = _rtc.RTCConfig(mode=_rtc.RTCMode.TRAINED)
+            else:
+                self.rtc_config = _rtc.RTCConfig(mode=_rtc.RTCMode.GUIDED,
+                                                 max_guidance_weight=float(rtc_max_guidance_weight))
         else:
             self.rtc_config = None
         self.execution_horizon = execution_horizon
@@ -128,8 +135,8 @@ class OpenpiBackend:
             'checkpoint_digest': digest, 'model_sha256': digest, 'norm_stats_files': stats_files,
             'fps': FPS, 'action_horizon': self.action_horizon,
             'num_steps': None if num_steps is None else int(num_steps),
-            'rtc_enabled': self.rtc, 'rtc_mode': 'guided' if self.rtc else None,
-            'rtc_max_guidance_weight': float(rtc_max_guidance_weight) if self.rtc else None,
+            'rtc_enabled': self.rtc, 'rtc_mode': self.rtc_mode,
+            'rtc_max_guidance_weight': float(rtc_max_guidance_weight) if (self.rtc and rtc_mode == 'guided') else None,
             'execution_horizon': execution_horizon, 'prompt_mode': 'request', 'jax_platform': device_kind,
             'noise': 'numpy default_rng(inference_seed), restarted at each episode reset',
             'camera_rig': self.rig,

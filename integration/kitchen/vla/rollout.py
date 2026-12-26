@@ -228,11 +228,15 @@ def run(trajectory, output, client, *, seconds=60, clock='realtime', replan=40, 
                 if clock == 'lockstep':
                     # Pause wall-clock computation, NOT a synthetic simulated hold.
                     actions, model = future.result(timeout=timeout)
+                    elapsed = env.frame - observed
+                    delay = elapsed
+                    if execution_chunk is not None:
+                        lead = max(1, min(elapsed + 1, execution_chunk - 1))
                     if not buffer.merge(observed, actions, model, env.frame, limit=execution_chunk):
                         raise RuntimeError('Inference chunk entirely expired')
                     pending_observation, boundary = requested_capture, True
                     if performance:
-                        performance.add('observation_age_frames', env.frame-observed)
+                        performance.add('observation_age_frames', elapsed)
                     future = None
                     report['inferences'] += 1
                     action = buffer.get(env.frame)

@@ -7,7 +7,13 @@ from pathlib import Path
 from unittest.mock import patch
 import numpy as np
 from integration.kitchen.tasks.catalog import cases,chain,ATOMIC,HEAT
-from integration.kitchen.tasks.language import coarse_instruction,instruction
+from integration.kitchen.tasks.language import (
+    coarse_instruction,
+    coarse_instruction_variants,
+    instruction,
+    instruction_variants,
+    sequenced_coarse_instruction,
+)
 from integration.kitchen.data.annotations import build_annotations,validate_sidecar,digest
 
 
@@ -46,6 +52,37 @@ class LanguageAnnotationsTests(unittest.TestCase):
         self.assertEqual([(s['skill'],s['start_step'],s['end_step']) for s in result['fine_segments']],
                          [('L2',0,11),(HEAT,11,36),('B1',36,51)])
         self.assertEqual(result['fine_segments'][1]['instruction'],'Heat the hot dog and place it on the serving tray.')
+        # Atomic timeline splits HEAT into exact primitive skills R1 -> R4 -> R2 and tiles [0, 51).
+        self.assertEqual([(s['skill'],s['parent_skill'],s['start_step'],s['end_step']) for s in result['atomic_segments']],
+                         [('L2','L2',0,11),('R1',HEAT,11,20),('R4',HEAT,20,26),('R2',HEAT,26,36),('B1','B1',36,51)])
+        self.assertEqual(result['atomic_segments'][2]['instruction'],
+                         'Heat the hot dog in the microwave, wait until it is ready, and open the door.')
+        self.assertTrue(result['sequenced_coarse_instruction'].startswith('First, wash the banana'))
+        self.assertIn('Current step: Heat the hot dog in the microwave',
+                      result['atomic_segments'][2]['hierarchical_instruction'])
+        self.assertEqual(result['atomic_segments'][-1]['remaining_instruction'],
+                         'Deliver the serving tray to the user with both arms.')
+
+    def test_controlled_paraphrases_and_prefix_disambiguation_across_catalog(self):
+        for case in cases():
+            seq = sequenced_coarse_instruction(case)
+            variants = coarse_instruction_variants(case)
+            self.assertEqual(variants[0], seq)
+            self.assertGreaterEqual(len(variants), 4)
+            for v in variants:
+                self.assertNotIn('{', v)
+                self.assertTrue(v.endswith('.'))
+            if case['task'] in ATOMIC:
+                self.assertEqual(seq, coarse_instruction(case))
+            elif len(chain(case)) > 1:
+                # Multi-stage coarse prompts must not start with the exact single-stage imperative prefix.
+                first_fine = instruction(chain(case)[0], case)
+                self.assertFalse(seq.startswith(first_fine[:-1]))
+                self.assertTrue(seq.startswith('First, '))
+            for skill in chain(case):
+                sv = instruction_variants(skill, case)
+                self.assertEqual(sv[0], instruction(skill, case))
+                self.assertEqual(len(sv), 4)
 
     def test_midframe_action_is_a_real_training_row_not_a_physics_tick(self):
         data=self.fixture();data['actions/tick']=np.insert(data['actions/tick'],1,101)
@@ -78,3 +115,25 @@ class LanguageAnnotationsTests(unittest.TestCase):
                 changed=copy.deepcopy(annotation);changed['fine_segments'][0]['end_step']=12
                 path.write_text(json.dumps(changed))
                 with self.assertRaisesRegex(ValueError,'does not match'):validate_sidecar('trajectory.h5',path,digest(path))
+
+    def test_remaining_instruction_variants_and_atomic_boost_quotas(self):
+        from integration.kitchen.data.collect_dataset import instruction_samples
+        annotation = self.build(self.fixture())
+        for seg in annotation['fine_segments'] + annotation['atomic_segments']:
+            self.assertEqual(seg['remaining_instruction_variants'][0], seg['remaining_instruction'])
+            self.assertGreaterEqual(len(seg['remaining_instruction_variants']), 4)
+
+        all_cases = cases('all')
+        base_40 = instruction_samples(all_cases, 40, atomic_boost=False)
+        boost_40 = instruction_samples(all_cases, 40, atomic_boost=True)
+        boost_20 = instruction_samples(all_cases, 20, atomic_boost=True)
+        self.assertEqual(sum(base_40.values()), 3927)
+        self.assertEqual(sum(boost_40.values()), 4170)
+        self.assertEqual(sum(boost_20.values()), 2085)
+        for case in all_cases:
+            if case['task'] == 'B1':
+                self.assertEqual(boost_40[case['case_id']], 8)
+            elif case['task'] == 'R3':
+                self.assertEqual(boost_40[case['case_id']], 30)
+            elif case['task'] in ('R1', 'R2', 'R4'):
+                self.assertEqual(boost_40[case['case_id']], 60)

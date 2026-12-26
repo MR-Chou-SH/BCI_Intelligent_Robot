@@ -8,6 +8,8 @@ SmolVLA 单任务试验入口：[独立 CUDA 环境、图像数据、训练、RT
 
 全任务各两条无图像轨迹：使用 [批量采集脚本说明](docs/kitchen_platform_v3_20261020/DATASET_COLLECTION_CN.md)，目标为 100 用例 × 2 条，支持失败重试和断点续跑。
 
+Linux 新工作区先按[环境部署步骤](docs/kitchen_platform_v3_20261020/LINUX_TASK_COLLECTION_CN.md#1-linux-环境)使用已有 Python 3.12 创建项目 `.venv` 并安装锁定依赖。IDE 选择 `.venv/bin/python`；采集脚本会直接使用该解释器。该环境用于无图像 CPU 仿真与轨迹重放。
+
 左侧连续轨迹、局部让位及全任务回 home 检查见[运动连续性记录](docs/development_log/2026-10-26-kitchen-motion-continuity.md)，内含正常速度 MP4 的位置与前后量化对比。
 
 最新水果轨迹已改为斜向接近与曲线携带，采用整段关节插值；[曲线路径记录](docs/development_log/2026-10-27-curved-fruit-trajectories.md)提供25fps正常速度视频、实际TCP运动核对和验证边界。
