@@ -1,0 +1,327 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Kitchen V4 · 厨房仿真</title>
+<link rel="icon" href="data:,">
+<style>
+*{box-sizing:border-box}
+:root{--ink:#182936;--active:#087857;--mint:#bcf690;--line:#d7dedf;color:var(--ink);font:14px system-ui,"Noto Sans CJK SC",sans-serif}
+body{margin:0;height:100vh;background:radial-gradient(at 50% 40%,#f3f7f7,#dae3e8);overflow:hidden}
+canvas{width:100%;height:100%;position:fixed;inset:0;touch-action:none;cursor:grab}
+canvas:active{cursor:grabbing}
+button,select,.file{font:inherit;color:inherit;cursor:pointer;border:0;background:none;padding:0;display:inline-flex;align-items:center;justify-content:center;gap:7px;white-space:nowrap;min-height:36px;border-radius:10px;font-weight:550}
+button:hover,select:hover,.file:hover{background:#1727320d}
+button:disabled{opacity:.38;cursor:default}
+button:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid #4db995}
+svg{width:19px;height:19px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;flex-shrink:0}
+header,.brand,.row,.tools,.mode,.transport,.left,.right{display:flex;align-items:center}
+header{position:absolute;inset:0 0 auto;justify-content:space-between;padding:0 3vw;height:72px;background:#fff;border-bottom:1px solid #ced9dc}
+.brand{font-size:19px;letter-spacing:-.6px;font-weight:750;gap:10px}
+.brand svg{width:33px;height:33px;stroke-width:1.6;color:#078264}
+.brand small{font-size:11px;color:#48616d;background:#edf2f3;border-radius:6px;padding:4px 7px;letter-spacing:.6px}
+.mode{padding:4px;background:#edf1f2;border-radius:12px;gap:2px}
+.mode button{min-height:33px;padding:0 14px;color:#65737b;font-size:13px}
+.mode button.on{color:#12303b;background:white;box-shadow:0 1px 4px #0e2c3921}
+.right{gap:18px}.file{padding:0 9px;font-size:13px}
+.row{position:absolute;inset:97px 3vw auto;justify-content:space-between;pointer-events:none;align-items:flex-start}
+.row>*{pointer-events:auto}
+h1{margin:0 0 6px;font-size:clamp(18px,1.7vw,25px);letter-spacing:-.6px;font-weight:700}
+.status{font-size:13px;color:#536872;display:flex;gap:7px;align-items:center}
+.dot{width:8px;height:8px;background:#11a477;border-radius:50%}.dot.idle{background:#d48a32}
+.tools{background:#ffffffea;border:1px solid #d1dbde;border-radius:13px;box-shadow:0 3px 15px #1c3e4b09;padding:4px;gap:3px}
+.tools button{padding:0 12px;font-size:13px}
+.tools .on{background:#e0f3eb;color:#06644e}
+.tools button:last-child{width:36px;padding:0}
+.divider{height:21px;width:1px;background:#ccd6d7;margin:0 3px}
+footer{position:absolute;bottom:24px;left:50%;transform:translateX(-50%);width:min(870px,94vw);text-align:center}
+.hint{font-size:12px;color:#485d66;letter-spacing:.15px;margin-bottom:12px;display:inline-block;padding:5px 13px;border-radius:12px;background:#f6fafbe8}
+.transport{background:#14242ff5;box-shadow:0 10px 30px #18293629;color:white;padding:14px 18px;gap:15px;border-radius:19px}
+.transport button{width:34px;height:34px;flex-shrink:0}
+.transport button:hover,.transport select:hover{background-color:#ffffff20}
+#play{color:#152828;background:var(--mint);width:42px;height:42px;border-radius:50%}
+#play:hover{background:white}
+#timeline{flex:1;min-width:30px;appearance:none;height:5px;cursor:pointer;border-radius:4px;margin:0;background:linear-gradient(to right,var(--mint) var(--at,0%),#51606a var(--at,0%))}
+#timeline::-webkit-slider-thumb{appearance:none;width:14px;height:14px;background:var(--mint);border-radius:50%}
+#timeline::-moz-range-thumb{background:var(--mint);width:14px;height:14px;border:none;border-radius:50%}
+#time{font:13px ui-monospace,monospace;font-variant-numeric:tabular-nums;white-space:nowrap}
+select{font-size:13px;padding:0 4px;color:#fff}option{color:var(--ink);background:white}
+.transport .on{color:var(--mint);background:#caffaa18}
+#notice{position:fixed;z-index:4;top:45%;left:50%;transform:translate(-50%,-50%);background:white;box-shadow:0 5px 35px #1c3e4b22;border-radius:15px;line-height:1.7;padding:20px 24px;max-width:90vw;width:max-content;white-space:pre-line}
+[hidden]{display:none!important}
+@media(max-width:720px){
+ header{height:60px}.brand{font-size:16px;gap:5px}.brand small,.file span,.mode svg,.hint,.tools svg:not(#reset svg){display:none}
+ .row{top:78px;display:block}.tools{margin-top:14px;width:fit-content}.tools button{padding:0 10px}.right{gap:4px}
+ .mode button{padding:0 9px;font-size:12px}.transport{padding:11px 10px;gap:6px}.transport button{width:27px}#play{width:36px;height:36px}
+ #time{font-size:11px}footer{bottom:14px}.status{font-size:12px}
+}
+@media(max-height:530px){header{height:49px}.row{top:60px}.hint,.status{display:none}footer{bottom:5px}.transport{padding:5px 12px}}
+</style>
+<canvas id="view"></canvas>
+<header>
+ <div class="brand"><svg viewBox="0 0 32 32"><path d="M16 2 29 9.4v13.2L16 30 3 22.6V9.4zM3 9.4l13 7.4 13-7.4M16 17v13M10 6l13 7.4v6.2"/></svg>Kitchen <small>V4</small></div>
+ <div class="right"><div class="mode">
+  <button class="on" id="recorded"><svg viewBox="0 0 24 24"><path d="M4 10a8 8 0 1 1 2 8M4 4v6h6m2-2v5l3 2"/></svg>轨迹回放</button>
+  <button id="live"><svg viewBox="0 0 24 24"><path d="M5 5a10 10 0 0 0 0 14M19 5a10 10 0 0 1 0 14M8 8a6 6 0 0 0 0 8M16 8a6 6 0 0 1 0 8"/><circle cx="12" cy="12" r="1.8"/></svg>实时接收</button>
+ </div><button class="file" id="open" title="打开 world.jsonl 轨迹"><svg viewBox="0 0 24 24"><path d="M3 19V5h7l2 3h9v3M3 19l3-8h16l-3 8z"/></svg><span>打开记录</span></button><input type="file" id="file" hidden accept=".jsonl"></div>
+</header>
+<div class="row">
+ <div><h1 id="title">苹果抓取与放置</h1><div class="status"><i class="dot" id="dot"></i><span id="status">正在载入仿真场景</span></div></div>
+ <div class="tools">
+  <button data-camera="wide" class="on">全景</button><button data-camera="close">抓取特写</button><button data-camera="top">俯视</button>
+  <i class="divider"></i><button id="trail" title="显示苹果的运动轨迹"><svg viewBox="0 0 24 24"><circle cx="5" cy="18" r="2.5"/><circle cx="19" cy="6" r="2.5"/><path d="M7.5 18h7a3 3 0 0 0 0-6h-5a3 3 0 0 1 0-6h7"/></svg>轨迹</button>
+  <button id="reset" aria-label="重置视角" title="重置视角"><svg viewBox="0 0 24 24"><path d="M3 9a9 9 0 1 1 2 9M3 3v6h6"/></svg></button>
+ </div>
+</div>
+<footer><div class="hint">拖动旋转　·　滚轮缩放　·　右键平移　·　空格播放或暂停</div>
+ <div class="transport">
+  <button id="play" aria-label="暂停"></button>
+  <button id="restart" title="从头播放" aria-label="从头播放"><svg viewBox="0 0 24 24"><path d="M5 5v14m14-14L8 12l11 7z"/></svg></button>
+  <input id="timeline" aria-label="仿真进度" type="range" min="0" max="7.32" step=".001" value="0">
+  <span id="time">0.00 / 7.32 s</span>
+  <select id="speed" title="播放速度" aria-label="播放速度"><option value=".25">0.25×</option><option value=".5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option></select>
+  <button id="loop" class="on" title="循环播放" aria-label="循环播放"><svg viewBox="0 0 24 24"><path d="m16 2 4 4-4 4m4-4H7a4 4 0 0 0-4 4v2m5 10-4-4 4-4m-4 4h13a4 4 0 0 0 4-4v-2"/></svg></button>
+  <button id="full" title="全屏" aria-label="全屏"><svg viewBox="0 0 24 24"><path d="M3 9V3h6m6 0h6v6m0 6v6h-6m-6 0H3v-6"/></svg></button>
+ </div>
+</footer>
+<div id="notice" role="status">正在加载厨房场景…</div>
+<script>/*THREE_LIBRARY*/</script>
+<script>
+'use strict';
+const assets = /*VIEWER_DATA*/;
+const $ = id=>document.getElementById(id), T=THREE, canvas=$('view'), manifest=assets.scene;
+const root=new T.Group(), scene=new T.Scene(), camera=new T.PerspectiveCamera(36,1,.01,70);
+const nodes=manifest.bodies.map(()=>new T.Group()), target=new T.Vector3(), front=new T.Vector3();
+const apple=manifest.bodies.findIndex(b=>b.name==='apple');
+let renderer, yaw, pitch, distance, preset='wide', dirty=true, messageTimer;
+let frames=[], points=[], time=0, duration=0, playing=true, loop=true, stream=null, seenAt=0, lastFrame=null;
+let trail=null, label='苹果抓取与放置', stats='云端记录', startTick=0;
+function notice(text,hide=false){
+ clearTimeout(messageTimer); $('notice').textContent=text; $('notice').hidden=!text;
+ if(hide)messageTimer=setTimeout(()=>notice(''),4500);
+}
+function status(text,idle=false){
+ $('status').textContent=text; $('dot').classList.toggle('idle',idle);
+}
+async function unpack(data){
+ const bytes=Uint8Array.from(atob(data),c=>c.charCodeAt(0));
+ const stream=new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
+ return new Response(stream).arrayBuffer();
+}
+async function loadMesh(data){
+ const buf=await unpack(data), n=new Uint32Array(buf,0,1)[0];
+ const geom=new T.BufferGeometry(), attrs=new T.InterleavedBuffer(new Float32Array(buf,4,n*6),6);
+ geom.setAttribute('position',new T.InterleavedBufferAttribute(attrs,3,0));
+ geom.setAttribute('normal',new T.InterleavedBufferAttribute(attrs,3,3));
+ geom.setIndex(new T.BufferAttribute(new Uint32Array(buf,4+n*24),1));
+ return geom;
+}
+function geometry(g,meshes){
+ const [x,y,z]=g.native_size;
+ switch(g.type){
+  case 2:return new T.SphereGeometry(x,32,20);
+  case 3:return new T.CapsuleGeometry(x,2*y,5,16);
+  case 4:return new T.SphereGeometry(1,24,16).scale(x,z,y);
+  case 5:return new T.CylinderGeometry(x,x,2*y,32);
+  case 6:return new T.BoxGeometry(2*x,2*z,2*y);
+  case 7:return meshes[g.mesh];
+  default:throw Error('不支持的几何体 '+g.type);
+ }
+}
+async function build(){
+ renderer=new T.WebGLRenderer({canvas,antialias:true,alpha:true});
+ renderer.setPixelRatio(Math.min(devicePixelRatio,1.6));
+ renderer.shadowMap.enabled=true; renderer.shadowMap.type=T.PCFSoftShadowMap;
+ // Mirror resources use X,Z,Y. Reflect the whole scene once for right-handed WebGL.
+ root.scale.z=-1; scene.add(root); root.add(...nodes);
+ const meshes={};
+ await Promise.all(Object.entries(assets.meshes).map(async([key,data])=>{meshes[key]=await loadMesh(data)}));
+ for(const g of manifest.geoms){
+  if(g.type===0)continue;
+  const color=new T.Color().setRGB(...g.rgba.slice(0,3),T.SRGBColorSpace);
+  if(g.body_id===apple)color.setHex(0xe5251c);
+  if(g.body_id>0&&g.body_id<25&&color.r>.91&&color.g>.91&&color.b>.91)color.setHex(0xe0e6eb);
+  const material=new T.MeshStandardMaterial({color,roughness:.66,metalness:.04});
+  const item=new T.Mesh(geometry(g,meshes),material);
+  const [w,x,y,z]=g.quaternion_wxyz;
+  item.position.fromArray(g.position);item.quaternion.set(x,y,z,w);
+  item.castShadow=true;item.receiveShadow=true;nodes[g.body_id].add(item);
+ }
+ const key=new T.DirectionalLight(0xfff6e8,2.0);key.position.set(-2.5,5,3);
+ key.castShadow=true;key.shadow.mapSize.set(1536,1536);key.shadow.normalBias=.002;
+ Object.assign(key.shadow.camera,{left:-2,right:2,top:2,bottom:-2,near:.1,far:12});
+ key.shadow.camera.updateProjectionMatrix();
+ const rim=new T.DirectionalLight(0xd8ecff,1.05);rim.position.set(1,2,-3);
+ scene.add(new T.HemisphereLight(0xffffff,0xbbc6ce,1.67),key,rim);
+ const floor=new T.Mesh(new T.PlaneGeometry(35,35),new T.ShadowMaterial({opacity:.16}));
+ floor.rotation.x=-Math.PI/2;floor.receiveShadow=true;scene.add(floor);
+ const grid=new T.GridHelper(30,150,0x869da7,0x9bb1bb);
+ grid.material.transparent=true;grid.material.opacity=.23;scene.add(grid);
+ scene.fog=new T.FogExp2(0xe3ebed,.064);
+ trail=new T.Line(new T.BufferGeometry(),new T.LineBasicMaterial({color:0x00876c,depthTest:false}));
+ trail.renderOrder=10;trail.visible=false;scene.add(trail);
+ resize();
+}
+function aim(){
+ const r=distance*Math.cos(pitch);
+ camera.position.set(r*Math.sin(yaw),distance*Math.sin(pitch),r*Math.cos(yaw)).add(target);
+ camera.lookAt(target);dirty=true;
+}
+function view(name){
+ preset=name;
+ const fit=Math.max(1,1.43/camera.aspect);
+ const options={
+  wide:[-.26,.52,3.96*fit,.035,.90,.08],
+  close:[-.32,.56,1.5*fit,-.48,.97,.35],
+  top:[0,1.569,3.72*fit,.09,.78,.035]
+ };
+ const [a,e,d,x,y,z]=options[name]; yaw=a;pitch=e;distance=d;target.set(x,y,z);
+ document.querySelectorAll('[data-camera]').forEach(b=>b.classList.toggle('on',b.dataset.camera===name));
+ aim();
+}
+function resize(){
+ renderer.setSize(innerWidth,innerHeight,false);
+ camera.aspect=innerWidth/innerHeight;camera.updateProjectionMatrix();view(preset);
+}
+function checked(f){
+ if(f.schema!==1||f.type!=='world'||f.sceneHash!==manifest.model_scene_sha256||
+    !f.runtimeSession||!f.sceneEpoch||!Number.isSafeInteger(f.simTick)||!Number.isSafeInteger(f.sequence)||
+    f.bodies?.length!==nodes.length)throw Error('场景标识或帧格式不匹配');
+ for(const [i,b] of f.bodies.entries()){
+  if(b.id!==i||b.name!==manifest.bodies[i].name||b.position.length!==3||b.quaternion_wxyz.length!==4||
+     !b.position.every(Number.isFinite)||!b.quaternion_wxyz.every(Number.isFinite)||
+     Math.abs(Math.hypot(...b.quaternion_wxyz)-1)>.001)throw Error('刚体数据不完整');
+ }
+ return f;
+}
+function point(frame){
+ const [x,y,z]=frame.bodies[apple].position;return new T.Vector3(x,z,-y);
+}
+function setTrail(){
+ trail.geometry.dispose();trail.geometry=new T.BufferGeometry().setFromPoints(points);dirty=true;
+}
+const q=new T.Quaternion();
+function pose(a,b=a,t=0){
+ for(let i=0;i<nodes.length;i++){
+  const node=nodes[i],u=a.bodies[i],v=b.bodies[i],p=u.position,r=v.position;
+  node.position.set(p[0],p[2],p[1]).lerp(front.set(r[0],r[2],r[1]),t);
+  const [w,x,y,z]=u.quaternion_wxyz,[W,X,Y,Z]=v.quaternion_wxyz;
+  node.quaternion.set(-x,-z,-y,w).slerp(q.set(-X,-Z,-Y,W),t);
+ }
+ dirty=true;
+}
+function display(){
+ const tick=startTick+time*500;
+ let lo=0, hi=frames.length-1;
+ while(lo<hi){const mid=Math.ceil((lo+hi)/2);if(frames[mid].simTick<=tick)lo=mid;else hi=mid-1}
+ const a=frames[lo],b=frames[lo+1]||a;
+ pose(a,b,(tick-a.simTick)/(b.simTick-a.simTick||1));trail.geometry.setDrawRange(0,lo+1);
+ $('timeline').value=time;$('timeline').style.setProperty('--at',(time/(duration||1)*100)+'%');
+ $('time').textContent=time.toFixed(2)+' / '+duration.toFixed(2)+' s';
+ status(stats+'　·　'+(lo+1)+' / '+frames.length+' 帧');
+}
+function play(on){
+ playing=on;last=performance.now();
+ $('play').innerHTML='<svg viewBox="0 0 24 24" style="fill:currentColor;stroke:none"><path d="'+(on?'M6 4h4v16H6zM14 4h4v16h-4z':'M6 3l15 9-15 9z')+'"/></svg>';
+ $('play').setAttribute('aria-label',on?'暂停':'播放');
+}
+function mode(live){
+ stream?.close();stream=null;lastFrame=null;seenAt=0;
+ $('live').classList.toggle('on',live);$('recorded').classList.toggle('on',!live);
+ for(const id of ['play','restart','timeline','loop','speed'])$(id).disabled=live;
+ $('title').textContent=live?'厨房实时状态':label;
+ root.visible=!live;trail.visible=!live&&$('trail').classList.contains('on');dirty=true;
+ notice('');play(!live);
+ if(!live){
+  points=frames.map(point);setTrail();time=0;display();return;
+ }
+ status('等待本机状态流',true);$('time').textContent='等待数据';$('timeline').value=0;$('timeline').style.setProperty('--at','0%');
+ stream=new EventSource('/events');
+ stream.onmessage=e=>{
+  try{
+   const frame=checked(JSON.parse(e.data));
+   if(!lastFrame||frame.runtimeSession!==lastFrame.runtimeSession||frame.sceneEpoch!==lastFrame.sceneEpoch){
+    points=[];lastFrame=null;
+   }
+   if(lastFrame&&(frame.sequence<=lastFrame.sequence||frame.simTick<lastFrame.simTick))return;
+   seenAt=performance.now();lastFrame=frame;root.visible=true;pose(frame);
+   points.push(point(frame));if(points.length>1500)points.shift();
+   if($('trail').classList.contains('on')){setTrail();trail.visible=true}
+   status('已接收 · 第 '+frame.sequence+' 帧');$('time').textContent='Tick '+frame.simTick;
+  }catch(error){status('已拒绝数据 · '+error.message,true)}
+ };
+ stream.onerror=()=>status(lastFrame?'连接中断或本轮结束，等待重连':'等待 cloud.py 发送状态',true);
+}
+function load(text,name){
+ const next=text.trim().split(/\r?\n/).map(line=>checked(JSON.parse(line)));
+ for(let i=1;i<next.length;i++){
+  const a=next[i-1],b=next[i];
+  if(b.simTick<a.simTick||b.sequence<=a.sequence||b.runtimeSession!==a.runtimeSession||b.sceneEpoch!==a.sceneEpoch)
+   throw Error('请使用单次实验且按顺序保存的记录');
+ }
+ frames=next;startTick=frames[0].simTick;duration=(frames.at(-1).simTick-startTick)/500;
+ $('timeline').max=duration||1;
+ if(name){label=name;stats='本地记录'}
+ mode(false);
+}
+function controls(){
+ $('open').onclick=()=>$('file').click();
+ $('file').onchange=async e=>{
+  const file=e.target.files[0];if(!file)return;
+  try{load(await file.text(),file.name)}catch(error){notice('无法读取记录 · '+error.message,true)}
+  e.target.value='';
+ };
+ $('live').onclick=()=>{
+  if(location.protocol==='file:'){
+   notice('实时模式需要本地转发。\n在网页包目录运行 python3 web_view.py\n打开 http://127.0.0.1:8766 后选择实时接收。',true);return;
+  }
+  if(!stream)mode(true);
+ };
+ $('recorded').onclick=()=>mode(false);
+ $('play').onclick=()=>{if(!playing&&time>=duration)time=0;play(!playing)};
+ $('restart').onclick=()=>{time=0;play(true);display()};
+ $('timeline').oninput=e=>{play(false);time=+e.target.value;display()};
+ $('loop').onclick=()=>{loop=!loop;$('loop').classList.toggle('on',loop)};
+ $('full').onclick=()=>document.fullscreenElement?document.exitFullscreen():document.documentElement.requestFullscreen();
+ $('trail').onclick=()=>{
+  trail.visible=$('trail').classList.toggle('on');if(stream)setTrail();dirty=true;
+ };
+ $('reset').onclick=()=>view(preset);
+ document.querySelectorAll('[data-camera]').forEach(b=>b.onclick=()=>view(b.dataset.camera));
+ addEventListener('resize',resize);
+ addEventListener('keydown',e=>{
+  if(e.code==='Space'&&!stream&&!['INPUT','SELECT'].includes(e.target.tagName)){e.preventDefault();$('play').click()}
+ });
+ canvas.oncontextmenu=e=>e.preventDefault();
+ canvas.onpointerdown=e=>{document.activeElement?.blur();canvas.setPointerCapture(e.pointerId)};
+ canvas.onpointermove=e=>{
+  if(!canvas.hasPointerCapture(e.pointerId))return;
+  if(e.buttons===2){
+   target.addScaledVector(front.setFromMatrixColumn(camera.matrix,0),-e.movementX*distance/innerHeight*.65);
+   target.addScaledVector(front.setFromMatrixColumn(camera.matrix,1),e.movementY*distance/innerHeight*.65);
+  }else{
+   yaw-=e.movementX*.008; pitch=Math.max(.025,Math.min(1.569,pitch+e.movementY*.008));
+  }
+  aim();
+ };
+ canvas.onwheel=e=>{e.preventDefault();distance=Math.min(12,Math.max(.25,distance*Math.exp(e.deltaY*.001)));aim()};
+}
+let last=0;
+function animate(now){
+ if(playing&&duration){
+  time+=Math.max(0,now-last)*.001*Number($('speed').value);
+  if(time>=duration){if(loop)time%=duration;else{time=duration;play(false)}}
+  display();
+ }
+ if(stream&&seenAt&&now-seenAt>1000){status('状态流暂停，保留最后一帧',true);seenAt=0}
+ if(dirty){renderer.render(scene,camera);dirty=false}
+ last=now;requestAnimationFrame(animate);
+}
+(async()=>{
+ try{
+  await build();load(new TextDecoder().decode(await unpack(assets.demo)));controls();
+  last=performance.now();requestAnimationFrame(animate);
+ }catch(error){console.error(error);notice('场景加载失败 · '+error.message+'\n请使用支持 WebGL 和 gzip 解压的新版浏览器，并启用硬件加速。')}
+})();
+</script>
+</html>

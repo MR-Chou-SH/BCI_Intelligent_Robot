@@ -1,8 +1,14 @@
 # Project Status
 
-Last updated: 2026-11-30
+Last updated: 2026-12-26
 
 ## Kitchen Linux / Task Collection Development
+
+2026-12-26 An [optional browser viewer](../../scripts/pi05_v4/WEB.md) now reuses the V4 mesh export and world stream. Headless Chromium displayed the apple recording and accepted a replay through the loopback TCP-to-SSE bridge. Live cloud-to-browser timing and Unity rendering remain unverified.
+
+2026-12-26 Kitchen V4 checkpoint 21999 and MuJoCo now run together on a remote RTX 3090. The L1 apple case (seed 100000) passed with no guard or queue violations, 7.32 simulated seconds in 7.53 wall seconds. All 184 snapshots reached the local receiver. The last run averaged 13.95 incoming updates per second after warmup with a 4.96 s maximum gap. The SSH gateway is unsuitable for guaranteed real-time visual timing. Unity resources and TCP replay are ready for Editor testing. No Editor, XR or hardware results are claimed. See [test log](../development_log/2026-12-26-kitchen-cloud-unity.md).
+
+2026-12-26 Kitchen V4 checkpoint 21999 passed GPU inference and trained RTC checks on a remote RTX 3090. One local MuJoCo L1 apple rollout (seed 100000, synchronous, 15 actions per chunk) succeeded without guard violations. The 7.20 s simulation took 38.64 s. Mean steady latency was 175 ms on the server and 2973 ms end to end over the interactive SSH gateway. This path is for synchronous debugging. See [deployment and reproduction](../../scripts/pi05_v4/README.md).
 
 2026-11-17/19 pi0.5 closed-loop evaluation (checkpoint 10999, B300 batch 1024, 11k steps): the checkpoint now drives MuJoCo through the existing policy protocol (`vla/openpi_backend.py`, local RTX 5060 Ti, 0.20 s/chunk) with the training-time 4x relaxed controller and audit, looser policy criteria (0.5 s released on tray, 5 mm finger tolerance; collection criteria unchanged) and fresh seeds absent from training. L1 apple, 20 seeds: lockstep 18/20, realtime 15/20 (16/20 with RTC), receding horizon executing 25 of 50 actions 17/20, gripper servo x2 with gripper-gap state correction 19/20 (current default); executing only 10 actions fails 18/20 because the demonstrations pause ~28 frames before closing the gripper. First long tasks: D01 5/5, D06 1/5, C07 0/5, D08 0/5, D09 0/4 (batch interrupted); every task with a heating stage failed, causes not yet analysed. R1-R4 and loaded B1 can now use fresh seeds via the collection expert's own preparation (bit-identical to recorded initial states on 7 seeds). The planned 8 atomic tasks x 20 evaluation is paused: on 2026-11-19 this machine's RAM corrupted page-cache reads of the checkpoint (files verified correct against OSS). Simulation only; no real-device claim. [Details](../kitchen_platform_v3_20261020/LEROBOT_PI05_CN.md).
 

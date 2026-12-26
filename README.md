@@ -1,5 +1,15 @@
 # BCI Intelligent Robot
 
+## Kitchen V4 云端推理与仿真预览
+
+| 想做什么 | 从哪里开始 |
+| --- | --- |
+| 先看抓取效果，或接收正在运行的仿真 | [浏览器回放与实时接收](scripts/pi05_v4/WEB.md)，无需 Unity |
+| 在算家云部署 π0.5 和 MuJoCo | [部署、运行和停止服务](scripts/pi05_v4/README.md) |
+| 接入 Unity 或核对实验指标 | [状态接口与职责](docs/decisions/ADR-007-kitchen-cloud-view.md) · [实测记录](docs/development_log/2026-12-26-kitchen-cloud-unity.md) |
+
+仓库保留源代码与构建步骤。模型权重、实验记录和生成的网页与 Unity 资源包在本地单独管理。
+
 ## Kitchen V3 科研交接入口
 
 SmolVLA 单任务试验入口：[独立 CUDA 环境、图像数据、训练、RTC 推理服务与 MuJoCo 执行](docs/kitchen_platform_v3_20261020/SMOLVLA_PILOT_CN.md)。训练使用 `thirdparty/smolvla/.venv`，仿真使用原 `.venv`；OpenPI π0.5代码单独置于 `thirdparty/openpi`。可选[DiscoDemo状态RL试验](docs/data_diversity/DISCODEMO_KITCHEN_RUNBOOK_CN.md)用项目`.venv`，显式安装，不向VLA提供物体真值；尚无合格的完整任务RL专家。

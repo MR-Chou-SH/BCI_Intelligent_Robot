@@ -160,3 +160,15 @@ MUJOCO_LOG.TXT
 
 .cache/
 tmp/
+
+# Rebuild with python -m scripts.pi05_v4.unity_assets
+/m7_unity6000/Assets/Resources/KitchenCloudV4/
+/m7_unity6000/Assets/Resources/KitchenCloudV4.meta
+
+# Local files produced by scripts/pi05_v4/fetch.py and pack.sh
+/incoming/openpi.tar.gz*
+/incoming/lerobot.tar.gz*
+/incoming/tokenizer.model*
+/weights/15000/
+/weights/21999/
+/pi05-v4.sh
