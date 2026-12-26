@@ -105,6 +105,8 @@ class PolicyBoundaryTests(unittest.TestCase):
         a = np.arange(10*16, dtype=np.float32).reshape(10, 16)
         m = a/10
         self.assertTrue(buffer.merge(4, a, m, 7))
+        # Server RTC retains a[0:3] even though they expired before arrival.
+        self.assertEqual(9 - buffer.observed_frame, 5)
         np.testing.assert_array_equal(buffer.get(7), a[3])
         np.testing.assert_array_equal(buffer.prefix(9), m[5:])
         self.assertEqual(buffer.remaining(9), 5)

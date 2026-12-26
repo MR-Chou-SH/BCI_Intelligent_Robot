@@ -109,6 +109,25 @@ class TrainingLimitTests(unittest.TestCase):
         sampler.sample.side_effect = None
         self.assertEqual(env._violations(), [])
 
+    def test_explicit_collection_scale_reaches_only_the_private_controller(self):
+        env, guard = self._env()
+        self.assertEqual(env._apply_limits('training', 1.), ({'mode': 'default'}, None))
+        self.assertEqual(guard.allowed, [])
+        with patch('integration.kitchen.data.speed_stress.relax', return_value={}) as relax, \
+                patch('integration.kitchen.data.speed_stress.Audit'):
+            limits, _ = env._apply_limits('training', 2.5)
+        relax.assert_called_once_with(env.platform.controller, 2.5)
+        self.assertEqual(limits['scale'], 2.5)
+
+    def test_auto_scale_uses_source_report(self):
+        from integration.kitchen.vla import rollout
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / 'demo.h5'
+            source.with_name('report.json').write_text('{"postprocessing":{"status":"DIRECT_FAST"}}')
+            with patch.object(rollout, 'PolicyEnvironment', side_effect=rollout.ExpertPreparationFailed('test')) as env:
+                rollout.run(source, Path(tmp) / 'run', None, limits='source')
+            self.assertEqual(env.call_args.kwargs['motion_scale'], 4.)
+
     def test_default_limits_keep_the_conservative_guard(self):
         env, guard = self._env()
         limits, env.audit = env._apply_limits('default')

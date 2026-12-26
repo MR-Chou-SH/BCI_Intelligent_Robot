@@ -9,6 +9,8 @@ criterion that recorded the training data -- direct-fast/adaptive experts run on
 private controller relaxed 4x after the unrecorded preparation and are checked by
 the relaxed 25Hz audit (collect_experts.one_case). ``'default'`` keeps the
 conservative controller (0.7 rad/s, 0.12 m/s TCP) and the 15/40 N contact guard.
+An explicit motion_scale selects the collection factor. A factor of 1 keeps the
+conservative controller, while the training default remains DIRECT_FAST_FACTOR.
 Both are simulation settings, not real FR3 certification.
 
 Grip (``pad_friction`` / ``pad_schedule``): pad friction of both gripper pads, applied
@@ -71,12 +73,14 @@ class PolicyEnvironment:
                  limits='training', guard_mode='stop', criteria='policy', pad_friction=DEFAULT_PAD_FRICTION,
                  review_video=False, review_size=REVIEW_SIZE, pad_schedule=None, review_wrist_size=None,
                  live_view=False, gripper_stiffness=2.0, state_gap_correction=True, prompt=None,
-                 stage_prompts=None):
+                 stage_prompts=None, motion_scale=None):
         import json
         if gripper_stiffness is not None and not 0.5 <= gripper_stiffness <= 20.:
             raise ValueError('gripper_stiffness must be in [0.5, 20] (multiple of the trained gain) or None')
         if limits not in ('training', 'default'):
             raise ValueError('limits must be training or default')
+        if motion_scale is not None and (limits != 'training' or not 1 <= motion_scale <= 4):
+            raise ValueError('motion_scale requires training limits and a factor in [1,4]')
         if guard_mode not in ('stop', 'record'):
             raise ValueError('guard_mode must be stop or record')
         if type(state_gap_correction) is not bool:
@@ -184,7 +188,9 @@ class PolicyEnvironment:
                 self.grip = {**self.grip, 'schedule': dict(pad_schedule)}
             self.action_limits = ActionLimits(self.platform.scene)
             validate_initial(self.platform.controller, self.case)
-            self.limits, self.audit = self._apply_limits(limits)
+            self.limits, self.audit = self._apply_limits(limits, motion_scale)
+            self.motion_scale = self.limits.get('scale', 1.)
+            self.motion_limits = self.limits
             if self.criteria['name'] == 'policy':
                 from .criteria import PolicyQuality, tray_targets
                 self.quality = PolicyQuality(self.platform, tray_targets(self.case), self.criteria)
@@ -376,21 +382,20 @@ class PolicyEnvironment:
                 'preparation_seconds': (self.platform.controller.tick - started) / 500.,
                 'stages': [e['stage'] for e in expert.events]}
 
-    def _apply_limits(self, limits):
+    def _apply_limits(self, limits, motion_scale=None):
         """Relax only after preparation, as direct-fast collection does."""
-        if limits == 'default':
+        if limits == 'default' or motion_scale == 1.:
             return {'mode': 'default'}, None
         from integration.kitchen.data.collect_experts import DIRECT_FAST_FACTOR
-        from integration.kitchen.data.speed_stress import relax, Audit
+        from integration.kitchen.data.speed_stress import Audit
+        from .motion_limits import apply
         controller = self.platform.controller
-        values = relax(controller, DIRECT_FAST_FACTOR)
-        # Same device contacts as direct-fast collection (collect_experts.one_case).
-        for name in ('faucet_handle_geom', 'microwave_door_handle', 'microwave_start_geom'):
-            controller.contact_guard.allow_device_contact(name)
+        scale = DIRECT_FAST_FACTOR if motion_scale is None else motion_scale
+        values = apply(controller, scale)
         tolerance = self.criteria['finger_soft_limit_tolerance_m']
         if tolerance is not None:  # evaluation tolerance; collection keeps relax()'s value
             values = {**values, 'finger_soft_limit_tolerance_m': tolerance}
-        return {'mode': 'training', 'scale': DIRECT_FAST_FACTOR, **values}, Audit(self.platform, values)
+        return {'mode': 'training', 'scale': scale, **values}, Audit(self.platform, values)
 
     def _violations(self):
         if self.audit is None:

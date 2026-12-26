@@ -57,7 +57,7 @@ def caption_header(env, *, clock, replan, execution_chunk, rtc, pad_friction, pa
 
 def run(trajectory, output, client, *, seconds=60, clock='realtime', replan=40, timeout=120, guard=True, video=False, audit=False, camera_rig=None, initial_seed=None, limits='training', guard_mode='stop', criteria='policy', pad_friction=None, review_video=False, review_size=(1600, 900), execution_chunk=None,
     rtc=False, pad_schedule=None, review_wrist_size=None, live=False, live_title='pi0.5 rollout', gripper_stiffness=None,
-    state_gap_correction=False, prompt=None, stage_prompts=None):
+    state_gap_correction=False, prompt=None, stage_prompts=None, on_world=None, motion_scale=None):
     output = Path(output)
     if clock not in ('realtime', 'lockstep', 'sync'):
         raise ValueError('clock must be realtime, lockstep or sync')
@@ -65,6 +65,10 @@ def run(trajectory, output, client, *, seconds=60, clock='realtime', replan=40, 
         raise ValueError('execution_chunk must be1..50 (one model chunk is50 frames)')
     if clock == 'sync' and execution_chunk is None:
         raise ValueError('sync clock (receding horizon) needs execution_chunk')
+    if limits == 'source':
+        from .motion_limits import scale_for
+        motion_scale = scale_for(Path(trajectory).with_name('report.json'))
+        limits = 'training'
     output.mkdir(parents=True, exist_ok=False)
     try:
         env = PolicyEnvironment(trajectory, guard=guard, camera_rig=camera_rig, initial_seed=initial_seed, limits=limits,
@@ -72,7 +76,7 @@ def run(trajectory, output, client, *, seconds=60, clock='realtime', replan=40, 
                                 review_video=review_video, review_size=review_size, pad_schedule=pad_schedule,
                                 review_wrist_size=review_wrist_size, live_view=live, gripper_stiffness=gripper_stiffness,
                                 state_gap_correction=state_gap_correction, prompt=prompt,
-                                stage_prompts=stage_prompts)
+                                stage_prompts=stage_prompts, motion_scale=motion_scale)
     except ExpertPreparationFailed as error:
         # The collection expert could not build this seed's initial scene; collection
         # would retry another seed. No policy action ran, so this is neither success
@@ -157,7 +161,7 @@ def run(trajectory, output, client, *, seconds=60, clock='realtime', replan=40, 
             """Server-side RTC: name the chunk still being executed and how much of it is used."""
             if not rtc:
                 return {}
-            executed = now - chunks.start
+            executed = now - chunks.observed_frame
             # sync asks only once the chunk is used up, so it may name an exhausted chunk:
             # the server still holds all 50 of its actions and aligns from `executed`.
             if executed <= 0 or (clock != 'sync' and not chunks.remaining(now)):
@@ -169,6 +173,8 @@ def run(trajectory, output, client, *, seconds=60, clock='realtime', replan=40, 
         # (measured latency is ~5-6 frames; the first chunk is merged synchronously).
         lead = replan if execution_chunk is None else max(1, execution_chunk // 2)
         captured_at = time.perf_counter()
+        if on_world:
+            on_world(env.platform.world())
         initial = env.observation()
         if performance:
             performance.add('observation_ms', (time.perf_counter()-captured_at)*1000)
@@ -272,6 +278,8 @@ def run(trajectory, output, client, *, seconds=60, clock='realtime', replan=40, 
                     performance.add('warmup_observation_to_apply_ms' if env.frame == 0 else 'observation_to_apply_ms',
                                     (applied_at-pending_observation)*1000)
             success = env.step(action)
+            if on_world:
+                on_world(env.platform.world())
             if performance:
                 controller = env.platform.controller
                 side = 'left' if env.case['task'] == 'L1' else 'right'
@@ -359,7 +367,9 @@ def parse_schedule(text):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--trajectory', type=Path, required=True)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument('--trajectory', type=Path)
+    source.add_argument('--case-id', help='Direct simulation case, e.g. kitchen_expert_v3:L1:apple (requires --initial-seed)')
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--host', default='127.0.0.1')
     parser.add_argument('--port', type=int, default=8001)
@@ -393,7 +403,9 @@ def main():
     parser.add_argument('--initial-seed', type=int,
                         help='evaluate a fresh research seed instead of the recorded training initial state; '
                              'R1-R4 and loaded B1 first run the collection expert\'s prepare() for that seed')
-    parser.add_argument('--limits', choices=('training', 'default'), default='training',
+    policy_limits = parser.add_mutually_exclusive_group()
+    policy_limits.add_argument('--motion-scale', help='auto reads the trajectory report, or specify a scale in [1,4]')
+    policy_limits.add_argument('--limits', choices=('training', 'default'), default='training',
                         help='training: 4x relaxed controller and audit that recorded the data; default: conservative controller')
     parser.add_argument('--pad-schedule', default=None,
                         help='one-way pad friction lift:press:base[:threshold_n], e.g. 3.0:0.3:0.9 -- strong while the pads carry an object up, weak while they drag/press it down')
@@ -414,26 +426,31 @@ def main():
     if (args.seconds <= 0 or args.timeout <= 0 or not 1 <= args.replan_remaining < 50
             or args.initial_seed is not None and not 0 <= args.initial_seed < 2**32):
         parser.error('Invalid positive rollout budget/replan threshold')
+    if args.case_id is not None and (':' not in args.case_id or args.initial_seed is None):
+        parser.error('--case-id requires a namespaced case and --initial-seed')
+    motion_scale = None
     if args.motion_scale == 'auto':
-        motion_scale = None
-    else:
+        if args.trajectory is None:
+            parser.error('--motion-scale auto requires --trajectory')
+        args.limits = 'source'
+    elif args.motion_scale is not None:
         try:
             motion_scale = float(args.motion_scale)
         except ValueError:
             parser.error('--motion-scale must be auto or a number in [1,4]')
         if not 1. <= motion_scale <= 4.:
             parser.error('--motion-scale must be auto or a number in [1,4]')
-    report = run(args.trajectory, args.output, PolicyClient(args.host, args.port, args.timeout),
+    report = run(args.case_id or args.trajectory, args.output, PolicyClient(args.host, args.port, args.timeout),
                  seconds=args.seconds, clock=args.clock, replan=args.replan_remaining, timeout=args.timeout, video=args.video, audit=args.audit, camera_rig=args.camera_rig, initial_seed=args.initial_seed, limits=args.limits, guard_mode=args.guard_mode, criteria=args.criteria, execution_chunk=args.execution_chunk, rtc=args.rtc,
                  pad_friction=args.pad_friction, pad_schedule=parse_schedule(args.pad_schedule), review_video=args.review_video,
                  review_size=tuple(int(v) for v in args.review_size.lower().split('x')),
                  live=args.live, live_title=f'pi0.5 {args.clock} seed {args.initial_seed}',
                  gripper_stiffness=args.gripper_stiffness, state_gap_correction=args.state_gap_correction,
-                 prompt=args.prompt, stage_prompts=args.stage_prompt,
+                 prompt=args.prompt, stage_prompts=args.stage_prompt, motion_scale=motion_scale,
                  review_wrist_size=None if args.review_wrist_size is None
                  else tuple(int(v) for v in args.review_wrist_size.lower().split('x')))
     print(json.dumps(report))
-    if report['status'] == 'PREPARATION_FAILED':
+    if report.get('status') == 'PREPARATION_FAILED':
         return 3
     return 0 if report['task_success'] else 1
 

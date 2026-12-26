@@ -114,6 +114,7 @@ class ChunkBuffer:
     """Absolute control-frame indices; discard inference actions already expired."""
     def __init__(self):
         self.start = 0
+        self.observed_frame = 0
         self.actions = np.empty((0, 16), dtype=np.float32)
         self.model = None
 
@@ -138,6 +139,8 @@ class ChunkBuffer:
         if skip >= len(actions):
             return False
         self.start = now
+        # The RTC server retains the entire original prediction, including skipped frames.
+        self.observed_frame = observed_frame
         self.actions = actions[skip:].copy()
         self.model = model[skip:].copy()
         if limit is not None:
