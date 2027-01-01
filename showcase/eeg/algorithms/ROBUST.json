@@ -1,0 +1,14 @@
+{
+  "arm": "ROBUST",
+  "version": "three-subject-20261121",
+  "cfg": {
+    "kind": "original",
+    "threshold": 0.65
+  },
+  "model": null,
+  "fitSubjects": [
+    "002",
+    "003",
+    "005"
+  ]
+}

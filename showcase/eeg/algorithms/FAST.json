@@ -1,0 +1,15 @@
+{
+  "arm": "FAST",
+  "version": "three-subject-20261121",
+  "cfg": {
+    "kind": "original",
+    "start": 200,
+    "margin": 0.03
+  },
+  "model": null,
+  "fitSubjects": [
+    "002",
+    "003",
+    "005"
+  ]
+}
