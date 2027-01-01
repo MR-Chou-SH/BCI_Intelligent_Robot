@@ -57,6 +57,8 @@ ROBUST 使用原冻结的 DYNAMIC_65 风险模型和 0.65 门槛，优先保持�
 - [冻结算法清单](../../research_analysis/M114_FREEZE_AND_COLLECTION_UPGRADE/FROZEN_ALGORITHM_MANIFEST.md)
 - [M114 三人开发与低响应迁移报告](../../research_analysis/m114_three_subject_transfer_20261121/run01/FINAL_REPORT.md)
 
+这里的 algorithms 目录是供网站阅读的冻结源码快照。完整可运行入口还依赖原始 run01 目录中的 prepare.py、冻结输入清单和封存模型，因此复现命令应在原始 run01 目录执行。
+
 原始离线入口示例：
 
 ~~~powershell
