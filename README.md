@@ -6,6 +6,10 @@
 
 [三频 SSVEP 数据集与逐场成绩](datasets/ssvep/README.md) · [下载个人历史及六人数据](https://github.com/MR-Chou-SH/BCI_Intelligent_Robot/releases/tag/ssvep-20261211-v1)
 
+## EEG Showcase
+
+[脑电模块展示入口](showcase/eeg/README.md) · [演示视频 Release](https://github.com/MR-Chou-SH/BCI_Intelligent_Robot/releases/tag/eeg-showcase-v1)
+
 ## Project Goal
 
 系统最终希望实现：
